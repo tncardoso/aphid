@@ -10,7 +10,7 @@ everything when you close the terminal. An alate is different in five ways:
 - It has a **memory**. What it learns in one session, it knows in the next.
 - It has a **heartbeat**. It wakes on a clock and looks at what it has.
 - It has a **crontab**. It can schedule a prompt to run at a time, in a
-  conversation of its own.
+  conversation of its own. It can also come back to a conversation one time.
 - It has a **[gateway](alate/gateway.md)**. You attach a terminal to it, and you
   detach again. The agent continues either way.
 
@@ -40,16 +40,21 @@ Three things make a session, and each ends differently:
 | Kind | Made when | Ends when |
 | --- | --- | --- |
 | resident | The alate starts. | Never. It stops with the alate. |
-| attached | A client attaches. | That client detaches. |
-| cron | A job comes due. | Its run ends. |
+| attached | A client attaches. | That client detaches. For a bridge, when its work is also complete. |
+| cron | A job comes due. | Its run ends. It stays open while the run waits for a new attempt, or while a follow-up or a permission question waits. |
 
 The **resident** session is where the heartbeat wakes. It keeps its context all
 day, which is what makes an alate resident and not new every quarter of an hour.
 Give it the work that must continue after you close the terminal.
 
 An **attached** session is yours, and it ends with your terminal. A run still in
-progress is stopped. This is deliberate: it keeps a day of attaching and
-detaching from filling the alate with conversations nobody returns to.
+progress is stopped, and the prompts that wait are cancelled. This is
+deliberate: it keeps a day of attaching and detaching from filling the alate
+with conversations nobody returns to.
+
+The Telegram bot and the colony bridge are different. They come back under the
+same name, so their work continues without them. Refer to [Work that is not
+lost](#work-that-is-not-lost).
 
 A terminal is not the only client that can attach. A client can say what it is
 when it attaches, and the session list then shows that in place of `attached`. A
@@ -77,6 +82,98 @@ that finished last week.
 A client that connects opens a session, so a window that reconnects after the
 daemon was restarted is in a new conversation and says so.
 
+## Work that is not lost
+
+Each reason to run is an **event**: a prompt, a chat message, a mention, a
+heartbeat, a job that is due, a follow-up, a late answer to a permission
+question, or a `prompt` from a plugin. The alate writes each event to `alate.db`
+before it does anything with it. A **run** is one period of
+work in one session. It starts with one or more events.
+
+**One run at a time.** A session does one run at a time. Different sessions run
+at the same time. An event that arrives during a run waits. When the run ends,
+all the events that wait in that session become one prompt.
+
+**Cancel.** `cancel` stops only the run in progress. The events that wait then
+start the next run.
+
+### After a stop
+
+If the alate stops during a run, the next start continues that run in the same
+session:
+
+- If the agent did not see the prompt, the alate gives the prompt again.
+- If a tool did not return, the agent is told that the call was interrupted. It
+  is also told to check the result before it runs the tool again. The alate does
+  not run the tool again by itself.
+- If the answer was complete, the alate only records that the run is complete.
+
+The alate starts a run three times at most. After that it gives up, and says so
+in a notice.
+
+A chat and the resident session go back to their old session only when that
+session has work left. If not, they start a new one. A permission question that
+waits for an answer is work. A terminal does not come
+back to its session, so the alate cancels the work of a terminal that was
+attached at the stop. A follow-up that waits is work, also when its time is days
+ahead. The alate does not cancel the follow-ups of a terminal. Refer to
+[Follow-ups](#follow-ups).
+
+The alate waits up to five seconds for a chat to attach again before it
+continues the work of that chat.
+
+### Messages that wait for delivery
+
+The alate writes each message that somebody must get to `alate.db` before it
+sends it. These are:
+
+- each answer in a Telegram chat, and the error when a run fails
+- each `send_message` from a job to a Telegram chat, to a terminal with a name,
+  or to a colony
+- each `colony_send`
+- each permission question that a chat did not answer in time. Refer to
+  [Permissions](#permissions)
+
+If the chat, the terminal or the colony is not there, the message waits. The
+alate sends the messages for one destination in order, one at a time. A
+destination that does not answer does not stop the others.
+
+If a delivery fails, the alate tries again after five seconds. It then waits
+longer after each failure, up to ten minutes. It gives up after seven days, or
+immediately if the destination refuses the message for a permanent cause, such
+as a bot that was blocked. It then says so in a notice.
+
+If the alate stops immediately after it sends a message, it can send the message
+again at the next start. Thus you can see a message two times, but you do not
+lose it.
+
+The text that a terminal shows during a run is live, and does not wait. The
+transcript has all of it.
+
+### When the model provider fails
+
+If a job, a follow-up, a heartbeat, a colony message or a late answer to a
+permission question fails because of the provider, the alate tries the run again
+after one minute, and then after five minutes. After three attempts it gives up,
+and says so in a notice.
+
+If you write in a conversation while its run waits for a new attempt, that
+attempt starts immediately. It is one of the three. Your message runs after it.
+
+If a person or a plugin asked, the alate does not try again. The error is shown,
+and you decide.
+
+### `alate.db`
+
+`alate.db` is a SQLite database. The alate removes the records of completed work
+and of messages that were sent after 30 days. It keeps the records of work and
+messages that failed. The transcripts and
+`alate.log` are separate, and the alate does not remove them.
+
+If `alate.db` is damaged, or a newer aphid wrote it, the alate does not start.
+The message gives the file and the cause. To start with no record of old work,
+stop the alate and move the file and its `-wal` and `-shm` files away.
+
 ## The home directory
 
 Each instance has one directory:
@@ -89,6 +186,7 @@ Each instance has one directory:
   memory/         the facts, as markdown
   cron.json       the jobs it has scheduled
   state.json      when the heartbeat last woke
+  alate.db        its work, its messages and its open permission questions
   gateway.sock    the socket that clients attach to
   alate.log       each frame the gateway sent
   .aphid/
@@ -259,7 +357,7 @@ alate starts.
 
 It wakes in the **resident** session, so the alate comes back to a conversation
 that remembers this morning. A wake does not happen while that session is
-already running, and missed wakes do not collect.
+already running or has an event that is due, and missed wakes do not collect.
 
 What the alate hears is, in order:
 
@@ -270,18 +368,24 @@ What the alate hears is, in order:
 Every attached terminal sees the wake, whichever conversation it is looking at.
 
 Use the heartbeat for "look around and see". Use [cron](#cron) for anything that
-must happen at a particular time.
+must happen at a particular time, one time or again and again.
 
 ## Cron
 
-The alate schedules its own work with the `cron` tool. Each job has a name, a
-schedule and a prompt.
+The alate schedules its own work with the `cron` tool. A **job** runs again and
+again, on a schedule. A **follow-up** runs one time. Each has a name, a time and
+a prompt.
 
 | Argument | Effect |
 | --- | --- |
-| `name` | Which job. A name that exists is replaced. |
-| `schedule` | Five fields, in local time. Use `off` to remove the job. |
+| `name` | Which job or follow-up. A name that exists is replaced. |
+| `schedule` | For a job: five fields, in local time. Use `off` to remove a job or a follow-up. |
+| `at` | For a follow-up: a local date and time, or a wait such as `+2h`. |
 | `prompt` | What to do. |
+
+Each call gives `schedule` or `at`, and not both. A call with no arguments lists
+the jobs and the follow-ups. One name cannot be a job and a follow-up at the
+same time: the tool refuses the second one.
 
 A job runs in a session of its own, which starts empty. The prompt must
 therefore hold everything the job needs: the session that runs it does not
@@ -308,6 +412,44 @@ The jobs are in `cron.json` in the home. You can edit that file yourself.
 }
 ```
 
+### Follow-ups
+
+Use a follow-up for something that happens one time, such as "look at the deploy
+in two hours":
+
+| `at` | When it runs |
+| --- | --- |
+| `2026-12-24 09:00` | At that local time. |
+| `+30m`, `+2h`, `+3d` | After that wait. |
+
+The tool answers with the local time that it understood. It refuses a time that
+is past, and a time more than one year ahead.
+
+A follow-up runs **in the session that made it**, so the agent remembers the
+conversation. The agent is told that the prompt is a follow-up and not the words
+of a person. If the session has a run in progress at that time, the follow-up
+waits for the end of the run.
+
+A follow-up is in `alate.db` and not in `cron.json`. It stays there when the
+alate stops:
+
+- After a restart, a chat goes back to the session that has the follow-up.
+- If the time went past while the alate was stopped, the follow-up runs at the
+  next start.
+- If you start a new conversation with `/new`, the old one stays open until the
+  follow-up has run.
+- If you detach the terminal that made it, or the alate stops while that
+  terminal is attached, the session closes. The follow-up then runs in a new
+  session, like a job. That session starts empty, and it answers with
+  `send_message`.
+
+`cancel` does not remove a follow-up. To remove one, ask the agent for it. The
+heartbeat continues while a follow-up waits.
+
+An alate can hold 64 jobs and 64 follow-ups. If you write a job in `cron.json`
+under the name of a follow-up that waits, both run. The `cron` tool then uses
+that name for both: `off` removes the two of them.
+
 ### Answering back
 
 Nobody is watching a job's own session, so what it says there reaches its
@@ -318,19 +460,21 @@ colony channel, a terminal, the resident conversation. That conversation is
 the words: a job cannot choose somewhere else to write.
 
 The tool is not gated by `permissions`. The destination is not the agent's to
-pick, and a question asked at three in the morning is a question nobody answers.
+pick, and a question at three in the morning would hold the message until
+somebody woke up.
 
-A conversation is found again by its id while it is still open, and by its name
-after that — `telegram: 42` comes back under that name when the chat reconnects,
-and so does `resident` when the alate is restarted. A terminal that said nothing
-when it attached is listed as `attached`, and several of them carry that one
-word: a job scheduled from such a terminal is answered while the terminal is
-there, and once it closes there is nothing to tell those apart, so the job is
-told there is nowhere to say it. Attach with a name — `aphid alate attach` and
-the Telegram bot both do — to be reachable tomorrow.
+A conversation is found again by its name. A Telegram chat, a window and a
+colony channel each have one. The message goes there when the destination can
+get it, which can be after the job ended. Refer to [Messages that wait for
+delivery](#messages-that-wait-for-delivery). The tool waits up to five seconds.
+It then tells the job that the message was said, that the message is kept, or
+why the message was refused.
 
-A message that has nowhere to go is reported to the job as a failed tool call,
-not swallowed. The job can then write what it found to the memory instead.
+A terminal that gave no name when it attached is listed as `attached`, and
+several of them carry that one word. `aphid alate attach` is such a terminal. A
+job scheduled from there is answered while the terminal is there. After it
+closes, nothing tells those terminals apart. The job then gets a failed tool
+call, and can write what it found to the memory instead.
 
 ### The schedule
 
@@ -356,8 +500,15 @@ its clock again in the same way.
 A job that goes past while the alate is stopped runs **one time** when the alate
 comes back. A daily job and a week of stopped time make one run, not seven.
 
-The names of the jobs, their schedules and their prompts are in the system
-prompt, so the alate knows what it already told itself to do.
+A job has one run at a time. If the job comes due again during its run, one
+occurrence waits and then runs. The alate skips the others. If you remove a job,
+the occurrence that waits does not run.
+
+If the alate stops during the run of a job, the run continues at the next start.
+Refer to [Work that is not lost](#work-that-is-not-lost).
+
+The names of the jobs and the follow-ups, their times and their prompts are in
+the system prompt, so the alate knows what it already told itself to do.
 
 ## Permissions
 
@@ -365,15 +516,71 @@ prompt, so the alate knows what it already told itself to do.
 
 | Value | Effect |
 | --- | --- |
-| `ask` | Ask each attached client. The first answer decides. |
+| `ask` | Ask you. The first answer decides. |
 | `allow` | Permit each call. |
 | `deny` | Refuse each call. |
 
-With `ask` and no terminal attached, there is nobody to ask, and the call is
-refused. An unattended agent that permitted instead could agree with itself all
-night.
+A command that only reads, such as `ls`, does not need permission.
 
-A question waits five minutes for an answer. After that it is refused.
+**With `ask`, no call that needs permission runs without an answer from a
+person.** Time does not permit a call, and an alate that nobody watches does not
+permit one either. The one exception is yours to make: a plugin that you install
+can answer for you.
+
+These get the question:
+
+- each terminal and each window that is attached, whichever conversation it
+  shows
+- the Telegram chat of the conversation that asks. For a job, this is the chat
+  that scheduled it.
+
+A colony never gets a question, and cannot answer one. The question shows the
+full call: the command, or the file and what the agent writes to it.
+
+### A question that nobody answers immediately
+
+The call waits five minutes for an answer. If nobody is there to answer, it does
+not wait. The question is then **deferred**:
+
+1. The call does not run. The agent is told that the call waits for approval,
+   and its run ends.
+2. The question stays open for 24 hours. The chat gets it as a message. A
+   terminal or a window that attaches later shows it.
+3. The conversation continues. You can write to the agent, and the next run of a
+   job is not held up.
+
+| Your answer | Result |
+| --- | --- |
+| Allow | The alate runs the call that you saw, one time. The agent gets the result. |
+| Allow always | The same. The alate also does not ask again for the same command, or for a change to the same file, until it stops. |
+| Deny | The call does not run. The agent is told. |
+| No answer in 24 hours | The call does not run. The agent is told. |
+
+**Allow** is for that call only. If the agent asks for the same call while the
+question is open, there is no second question. An answer to a question that is
+no longer open does nothing, and you are told so.
+
+A call that you approve late can still be stopped:
+
+- The plugins see the call again, and a plugin can refuse it. If a plugin changes
+  the arguments, the call does not run.
+- If `permissions` is `deny` when you answer, the call does not run.
+
+The deferred question of a chat or a job stays open when the alate stops. If the
+alate stops before it starts the call that you approved, it runs the call at the
+next start. If it stops during that call, it does not run the call again. The
+agent is told that the result is not known, and that it must check.
+
+A question closes without an answer in these conditions:
+
+- You cancel the run while the call waits for the answer.
+- The alate stops while the call waits for the answer. The agent can then ask
+  again.
+- The session closes. This occurs when you detach the terminal of that session,
+  and also when the alate stops while that terminal is attached.
+
+`send_attachment` is different. Its question is not deferred. If nobody answers
+in five minutes, the file is not sent.
 
 ## Plugins and skills
 
@@ -381,8 +588,8 @@ Rhai plugins in `<home>/.aphid/plugins` load when the alate starts. They are not
 gated by a trust question: there is no terminal to ask at, and the home is a
 directory that you made for this agent.
 
-A plugin that calls `prompt` puts words to the agent in the same queue that a
-terminal uses. A plugin listening for `code/tick` runs four times each second. See
+A plugin that calls `prompt` puts words to the agent in the **resident**
+session. They wait there for the run in progress, as a typed line does. A plugin listening for `code/tick` runs four times each second. See
 [Plugins](aphid/plugins.md).
 
 Skills in `<home>/.aphid/skills` and `<home>/.agents/skills` work as they do in

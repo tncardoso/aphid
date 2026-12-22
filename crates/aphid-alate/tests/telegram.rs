@@ -9,15 +9,18 @@
 
 mod common;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aphid_alate::config::Telegram;
-use aphid_alate::gateway::wire::{Envelope, Frame, Request, Risk};
-use aphid_alate::gateway::{Event, Server};
-use aphid_alate::telegram::{self, Api, Bridge, Call, Fetch};
-use aphid_code::plugins::permissions::{Decision, Risk as PermissionRisk};
+use aphid_alate::gateway::wire::{Envelope, Frame, Question, Request, Risk};
+use aphid_alate::gateway::{Event, Patience, Server};
+use aphid_alate::sessions::Kind;
+use aphid_alate::store::{SessionId, Store};
+use aphid_alate::telegram::{self, Api, Bridge, Call, Error, Fetch};
+use aphid_code::plugins::permissions::{Call as Asked, Decision, Risk as PermissionRisk};
 use aphid_core::{StopReason, Usage};
 use base64::Engine;
 use common::Temp;
@@ -41,6 +44,8 @@ struct Fake {
     /// What a download hands back, and the paths that were asked for.
     file: Mutex<Result<Vec<u8>, String>>,
     fetched: Mutex<Vec<String>>,
+    /// What the next messages are answered with, `Ok` for one that is taken.
+    refusals: Mutex<VecDeque<Result<(), Error>>>,
 }
 
 impl Fake {
@@ -53,6 +58,7 @@ impl Fake {
                 messages: AtomicI64::new(1),
                 file: Mutex::new(Ok(b"pretend this is Opus".to_vec())),
                 fetched: Mutex::new(Vec::new()),
+                refusals: Mutex::new(VecDeque::new()),
             }),
             feed,
         )
@@ -104,6 +110,11 @@ impl Api for Fake {
             if method == "getFile" {
                 let id = body["file_id"].as_str().unwrap_or("unknown").to_owned();
                 return Ok(json!({ "file_path": format!("voice/{id}.oga"), "file_size": 8_192 }));
+            }
+            if method == "sendMessage"
+                && let Some(Err(error)) = self.refusals.lock().expect("lock").pop_front()
+            {
+                return Err(error);
             }
             if method != "getUpdates" {
                 let message_id = self.messages.fetch_add(1, Ordering::Relaxed);
@@ -258,11 +269,15 @@ async fn event(events: &mut UnboundedReceiver<Event>) -> Event {
 
 /// What the daemon does when a client attaches: give it a session, and say so.
 fn greet(server: &Server, connection: u64) {
-    server.watch(connection, SESSION);
+    greet_in(server, connection, SESSION);
+}
+
+fn greet_in(server: &Server, connection: u64, session: &str) {
+    server.watch(connection, session);
     server.reply(
         connection,
         Envelope::from(
-            SESSION,
+            session,
             Frame::Hello {
                 instance: "test".to_owned(),
                 model: "some-model".to_owned(),
@@ -271,6 +286,108 @@ fn greet(server: &Server, connection: u64) {
             },
         ),
     );
+}
+
+/// What the daemon does with a prompt from update `id`: write it down, and say
+/// that it has.
+async fn accept(
+    server: &Server,
+    events: &mut UnboundedReceiver<Event>,
+    connection: u64,
+    id: i64,
+    said: &str,
+) {
+    let key = format!("telegram:{id}");
+    assert_eq!(
+        event(events).await,
+        Event::Asked {
+            connection,
+            session: Some(SESSION.to_owned()),
+            request: Request::Prompt {
+                text: said.to_owned(),
+                key: Some(key.clone()),
+                gather: false,
+            },
+        }
+    );
+    server.reply(connection, Envelope::from(SESSION, Frame::Accepted { key }));
+}
+
+/// The same for a recording, which the daemon then asks the chat to read.
+#[cfg(feature = "voice")]
+async fn accept_recording(
+    server: &Server,
+    events: &mut UnboundedReceiver<Event>,
+    connection: u64,
+    id: i64,
+    file: &str,
+) {
+    let key = format!("telegram:{id}");
+    assert_eq!(
+        event(events).await,
+        Event::Asked {
+            connection,
+            session: Some(SESSION.to_owned()),
+            request: Request::Recording {
+                key: key.clone(),
+                file: file.to_owned(),
+            },
+        }
+    );
+    server.reply(
+        connection,
+        Envelope::from(SESSION, Frame::Accepted { key: key.clone() }),
+    );
+    server.reply(
+        connection,
+        Envelope::from(
+            SESSION,
+            Frame::Recording {
+                key,
+                file: file.to_owned(),
+            },
+        ),
+    );
+}
+
+/// What the chat said a recording holds.
+#[cfg(feature = "voice")]
+async fn result(events: &mut UnboundedReceiver<Event>) -> aphid_alate::gateway::wire::Heard {
+    match event(events).await {
+        Event::Asked {
+            request: Request::RecordingResult { key, heard },
+            ..
+        } => {
+            assert_eq!(key, "telegram:1");
+            heard
+        }
+        other => panic!("expected what was heard, and got {other:?}"),
+    }
+}
+
+/// Hand the chat a message from the outbox, as the daemon does.
+fn hand(server: &Server, key: &str, text: &str) {
+    let connection = server.hand(&format!("telegram: {MINE}"), key, None, text);
+    assert!(connection.is_some(), "the chat is attached");
+}
+
+/// What the chat said became of a message.
+async fn delivered(events: &mut UnboundedReceiver<Event>) -> Request {
+    match event(events).await {
+        Event::Asked {
+            request: request @ Request::Delivered { .. },
+            ..
+        } => request,
+        other => panic!("expected an answer for a message, and got {other:?}"),
+    }
+}
+
+fn refused(code: u16, why: &str, retry_after: Option<u64>) -> Error {
+    Error::Refused {
+        code,
+        why: why.to_owned(),
+        retry_after,
+    }
 }
 
 fn text(body: &Value) -> String {
@@ -289,16 +406,7 @@ async fn a_message_becomes_a_prompt() {
     };
     greet(&server, connection);
 
-    assert_eq!(
-        event(&mut events).await,
-        Event::Asked {
-            connection,
-            session: Some(SESSION.to_owned()),
-            request: Request::Prompt {
-                text: "hello".to_owned()
-            },
-        }
-    );
+    accept(&server, &mut events, connection, 1, "hello").await;
 
     bridge.abort();
 }
@@ -373,7 +481,14 @@ async fn what_the_agent_says_arrives_as_one_message() {
         },
     ));
 
+    hand(&server, "reply:s-1:m-1", "the answer is 42");
+    assert_eq!(
+        delivered(&mut events).await,
+        Request::delivered("reply:s-1:m-1")
+    );
+
     let sent = api.nth("sendMessage", 0).await;
+    assert_eq!(api.calls("sendMessage").len(), 1);
     assert_eq!(sent["chat_id"], MINE);
     // The deltas whole, in one message, and no message for each of them.
     assert_eq!(text(&sent), "the answer is 42");
@@ -400,29 +515,17 @@ async fn another_session_is_not_this_chat_s_business() {
     greet(&server, connection);
     event(&mut events).await;
 
-    // Somebody else's conversation, and then this one's.
-    server.send(Envelope::from(
-        "s-2",
-        Frame::Text {
-            text: "not for you".to_owned(),
-        },
-    ));
-    server.send(Envelope::from(
-        SESSION,
-        Frame::Text {
-            text: "for you".to_owned(),
-        },
-    ));
-    server.send(Envelope::from(
-        SESSION,
-        Frame::TurnEnded {
-            usage: Usage::default(),
-            stop: StopReason::Stop,
-            error: None,
-        },
-    ));
+    // Somebody else's notice, and then this one's.
+    for (session, said) in [("s-2", "not for you"), (SESSION, "for you")] {
+        server.send(Envelope::from(
+            session,
+            Frame::Notice {
+                text: said.to_owned(),
+            },
+        ));
+    }
 
-    assert_eq!(text(&api.nth("sendMessage", 0).await), "for you");
+    assert_eq!(text(&api.nth("sendMessage", 0).await), "note: for you");
     assert_eq!(api.calls("sendMessage").len(), 1);
 
     bridge.abort();
@@ -487,18 +590,9 @@ async fn one_chat_keeps_one_connection() {
     };
     greet(&server, connection);
 
-    for said in ["first", "second"] {
-        assert_eq!(
-            event(&mut events).await,
-            Event::Asked {
-                connection,
-                session: Some(SESSION.to_owned()),
-                request: Request::Prompt {
-                    text: said.to_owned()
-                },
-            },
-            "both messages go down the same connection"
-        );
+    // Both messages go down the same connection.
+    for (id, said) in [(1, "first"), (2, "second")] {
+        accept(&server, &mut events, connection, id, said).await;
     }
 
     bridge.abort();
@@ -590,16 +684,29 @@ async fn a_permission_question_is_asked_and_answered_with_a_button() {
         panic!("attached");
     };
     greet(&server, connection);
-    event(&mut events).await;
-
-    // A run is in flight, which is what makes the question this chat's.
-    server.send(Envelope::from(SESSION, Frame::TurnStarted));
+    accept(&server, &mut events, connection, 1, "list the files").await;
 
     // The real confirmer, and the real wait. It blocks the caller, exactly as
     // it does on a session's own task, so it goes on a thread of its own.
-    let confirmer = server.confirmer();
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let kind = Kind::Attached {
+        channel: Some(format!("telegram: {MINE}")),
+        attachments: false,
+        durable: true,
+    };
+    store
+        .open_session(&SessionId::new(SESSION), &kind)
+        .expect("open");
+    let confirmer = server.confirmer(store, Patience::default());
     let asking = tokio::task::spawn_blocking(move || {
-        confirmer.confirm("bash", "rm -rf ./build", PermissionRisk::Destructive)
+        confirmer.consider(&Asked {
+            scope: Some(SESSION),
+            id: "c1",
+            tool: "bash",
+            arguments: r#"{"command":"rm -rf ./build"}"#,
+            summary: "rm -rf ./build",
+            risk: PermissionRisk::Destructive,
+        })
     });
 
     let question = api.nth("sendMessage", 0).await;
@@ -641,7 +748,7 @@ async fn a_permission_question_is_asked_and_answered_with_a_button() {
         .await
         .expect("the tool is answered within five seconds")
         .expect("the confirmer did not panic");
-    assert_eq!(decided, Decision::AllowAlways);
+    assert_eq!(decided, Ok(Decision::AllowAlways));
 
     // The spinner is cleared and the buttons are taken off, so an answered
     // question cannot be pressed again.
@@ -667,18 +774,21 @@ async fn a_question_for_nobody_here_is_left_alone() {
     greet(&server, connection);
     event(&mut events).await;
 
-    // No turn started here, so this belongs to a terminal or to a job.
+    // Asked for another chat, while a run goes in this one.
+    server.send(Envelope::from(SESSION, Frame::TurnStarted));
     server.send(Envelope::daemon(Frame::Confirm {
         id: 3,
         tool: "bash".to_owned(),
         summary: "ls".to_owned(),
         risk: Risk::Read,
+        to: Some(format!("telegram: {THEIRS}")),
+        until: None,
     }));
 
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         api.calls("sendMessage").is_empty(),
-        "a chat with nothing running is not asked: {:?}",
+        "a chat is asked for its own conversation: {:?}",
         api.calls("sendMessage")
     );
 
@@ -855,6 +965,8 @@ async fn a_failure_is_reported_one_time() {
         },
     ));
 
+    hand(&server, "error:1", "error: the provider said no");
+
     assert!(text(&api.nth("sendMessage", 0).await).contains("the provider said no"));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
@@ -884,17 +996,12 @@ async fn a_recording_becomes_an_echo_and_a_prompt() {
     };
     greet(&server, connection);
 
-    // The words the agent is given are the words that were said, and they go
-    // down the socket as an ordinary prompt: the wire knows nothing of audio.
+    // The daemon has the recording before anybody reads it, and the words the
+    // agent is given are the words that were said.
+    accept_recording(&server, &mut events, connection, 1, "file-1").await;
     assert_eq!(
-        event(&mut events).await,
-        Event::Asked {
-            connection,
-            session: Some(SESSION.to_owned()),
-            request: Request::Prompt {
-                text: "boa tarde".to_owned()
-            },
-        }
+        result(&mut events).await,
+        aphid_alate::gateway::wire::Heard::Text("boa tarde".to_owned())
     );
 
     // Telegram was asked where the file is, and then for the file itself.
@@ -936,19 +1043,11 @@ async fn a_recording_does_not_stop_the_other_chats() {
         panic!("the first event is the chat attaching");
     };
     greet(&server, connection);
+    accept_recording(&server, &mut events, connection, 1, "file-1").await;
 
     // The update after it is served, though the one before it never finishes.
     feed.send(json!([message(2, MINE, "hello")])).expect("feed");
-    assert_eq!(
-        event(&mut events).await,
-        Event::Asked {
-            connection,
-            session: Some(SESSION.to_owned()),
-            request: Request::Prompt {
-                text: "hello".to_owned()
-            },
-        }
-    );
+    accept(&server, &mut events, connection, 2, "hello").await;
 
     bridge.abort();
 }
@@ -968,9 +1067,15 @@ async fn a_silent_recording_is_said_to_be_silent() {
         panic!("the first event is the chat attaching");
     };
     greet(&server, connection);
+    accept_recording(&server, &mut events, connection, 1, "file-1").await;
 
     let said = text(&api.nth("sendMessage", 0).await);
     assert!(said.contains("could not make out"), "{said}");
+
+    assert!(matches!(
+        result(&mut events).await,
+        aphid_alate::gateway::wire::Heard::Error(_)
+    ));
 
     // Nothing was asked of the agent, and the chat is still attached.
     assert!(
@@ -998,22 +1103,19 @@ async fn a_recording_that_cannot_be_read_is_a_sentence() {
         panic!("the first event is the chat attaching");
     };
     greet(&server, connection);
+    accept_recording(&server, &mut events, connection, 1, "file-1").await;
 
     let said = text(&api.nth("sendMessage", 0).await);
     assert!(said.contains("not audio"), "{said}");
 
+    assert!(matches!(
+        result(&mut events).await,
+        aphid_alate::gateway::wire::Heard::Error(_)
+    ));
+
     // And the next message is still served.
     feed.send(json!([message(2, MINE, "hello")])).expect("feed");
-    assert_eq!(
-        event(&mut events).await,
-        Event::Asked {
-            connection,
-            session: Some(SESSION.to_owned()),
-            request: Request::Prompt {
-                text: "hello".to_owned()
-            },
-        }
-    );
+    accept(&server, &mut events, connection, 2, "hello").await;
 
     bridge.abort();
 }
@@ -1035,6 +1137,7 @@ async fn a_file_that_cannot_be_fetched_is_a_sentence() {
         panic!("the first event is the chat attaching");
     };
     greet(&server, connection);
+    accept_recording(&server, &mut events, connection, 1, "file-1").await;
 
     let said = text(&api.nth("sendMessage", 0).await);
     assert!(said.contains("stopped coming"), "{said}");
@@ -1082,7 +1185,7 @@ async fn a_recording_with_nothing_to_read_it_is_refused_once() {
 async fn a_file_that_is_not_audio_is_ignored() {
     let temp = Temp::new("telegram-not-audio");
     let (api, feed) = Fake::new();
-    let (_server, _events, bridge) = bridge(&temp, allowed(), api.clone());
+    let (server, mut events, bridge) = bridge(&temp, allowed(), api.clone());
 
     feed.send(json!([{
         "update_id": 1,
@@ -1093,6 +1196,12 @@ async fn a_file_that_is_not_audio_is_ignored() {
     }]))
     .expect("feed");
     feed.send(json!([message(2, MINE, "hello")])).expect("feed");
+
+    let Event::Opened { connection } = event(&mut events).await else {
+        panic!("attached");
+    };
+    greet(&server, connection);
+    accept(&server, &mut events, connection, 2, "hello").await;
 
     // The text after it is served, and the archive drew no sentence at all.
     api.nth("getUpdates", 2).await;
@@ -1130,12 +1239,6 @@ async fn a_job_speaking_from_its_own_session_reaches_the_chat() {
     let (api, feed) = Fake::new();
     let (server, mut events, bridge) = bridge(&temp, allowed(), api.clone());
 
-    // One message in, only to know when the chat has taken the greeting in:
-    // the greeting goes down one connection and a session's frames go to
-    // everybody watching it, so their order on the wire is not fixed, and a
-    // frame that arrives first is dropped for belonging to no session yet. The
-    // held prompt below is sent only once the chat knows which session is its
-    // own, so waiting for it is waiting for exactly that.
     feed.send(json!([message(1, MINE, "hello")])).expect("feed");
     let Event::Opened { connection } = event(&mut events).await else {
         panic!("attached");
@@ -1143,14 +1246,14 @@ async fn a_job_speaking_from_its_own_session_reaches_the_chat() {
     greet(&server, connection);
     event(&mut events).await;
 
-    // A frame from a job's session, delivered into this conversation.
-    server.send(Envelope::from(
-        SESSION,
-        Frame::Message {
-            from: "cron: morning-review".to_owned(),
-            text: "the build passed".to_owned(),
-        },
-    ));
+    // Said by a job, while this chat is in a conversation of its own.
+    let connection = server.hand(
+        "telegram: 42",
+        "call:s-9:m-1:c1",
+        Some("cron: morning-review"),
+        "the build passed",
+    );
+    assert!(connection.is_some());
 
     // Straight out, with no turn to end and nothing added to it.
     let said = api.nth("sendMessage", 0).await;
@@ -1163,32 +1266,434 @@ async fn a_job_speaking_from_its_own_session_reaches_the_chat() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_speaking_into_another_conversation_is_not_this_chat_s() {
     let temp = Temp::new("telegram-message-other");
+    let (api, _feed) = Fake::new();
+    let other = THEIRS;
+    let config = Telegram {
+        chats: vec![MINE, other],
+        ..allowed()
+    };
+    let (server, mut events, bridge) = bridge(&temp, config, api.clone());
+    // Two chats, and each one is in a conversation of its own.
+    for _ in 0..2 {
+        let Event::Opened { connection } = event(&mut events).await else {
+            panic!("attached");
+        };
+        greet_in(&server, connection, &format!("s-{connection}"));
+    }
+
+    for (chat, said) in [(other, "for the other"), (MINE, "for this one")] {
+        let key = format!("call:s-9:m-1:{chat}");
+        let from = Some("cron: nightly");
+        let handed = server.hand(&format!("telegram: {chat}"), &key, from, said);
+        assert!(handed.is_some());
+        assert_eq!(delivered(&mut events).await, Request::delivered(key));
+    }
+
+    // Both are said by now, so a line in the wrong chat would be here.
+    let said: Vec<_> = api
+        .calls("sendMessage")
+        .iter()
+        .map(|call| (call["chat_id"].clone(), text(call)))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (json!(other), "for the other".to_owned()),
+            (json!(MINE), "for this one".to_owned())
+        ]
+    );
+
+    bridge.abort();
+}
+
+/// Telegram forgets an update when a later one is asked for, so a message the
+/// daemon did not write down must be asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_is_not_moved_past_before_the_daemon_has_it() {
+    let temp = Temp::new("telegram-offset");
     let (api, feed) = Fake::new();
     let (server, mut events, bridge) = bridge(&temp, allowed(), api.clone());
+    feed.send(json!([message(1, MINE, "hello")])).expect("feed");
 
-    // As above: the held prompt is the point at which the chat is watching, so
-    // what follows is dropped for being another conversation's rather than for
-    // arriving early.
+    let Event::Opened { connection } = event(&mut events).await else {
+        panic!("attached");
+    };
+    greet(&server, connection);
+
+    // Heard, and never answered: a daemon that stopped before it wrote.
+    let first = event(&mut events).await;
+    let again = tokio::time::timeout(Duration::from_secs(15), async {
+        while api.calls("getUpdates").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    again.await.expect("the bridge polls again");
+    assert_eq!(api.calls("getUpdates")[1]["offset"], json!(0));
+
+    // Telegram gives it again, and the daemon sees the same key.
+    feed.send(json!([message(1, MINE, "hello")])).expect("feed");
+    let Event::Asked { request, .. } = first else {
+        panic!("a prompt");
+    };
+    let second = event(&mut events).await;
+    assert_eq!(
+        second,
+        Event::Asked {
+            connection,
+            session: Some(SESSION.to_owned()),
+            request,
+        }
+    );
+    server.reply(
+        connection,
+        Envelope::from(
+            SESSION,
+            Frame::Accepted {
+                key: "telegram:1".to_owned(),
+            },
+        ),
+    );
+    assert_eq!(api.nth("getUpdates", 2).await["offset"], json!(2));
+
+    bridge.abort();
+}
+
+/// What makes no event is moved past at once, or it would come for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_with_nothing_for_the_agent_is_moved_past() {
+    let temp = Temp::new("telegram-nothing");
+    let (api, feed) = Fake::new();
+    let (_server, _events, bridge) = bridge(&temp, allowed(), api.clone());
+    feed.send(json!([
+        json!({ "update_id": 5, "message": { "chat": { "id": MINE }, "photo": [] } }),
+        message(6, THEIRS, "let me in"),
+        message(7, MINE, "/help"),
+    ]))
+    .expect("feed");
+    assert_eq!(api.nth("getUpdates", 1).await["offset"], json!(8));
+    bridge.abort();
+}
+
+/// The bridge and the daemon together: a message that was never answered is
+/// answered in the chat after the alate starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_is_answered_in_the_chat_after_a_restart() {
+    use aphid_agent::testing::{Turn, scripted};
+    use aphid_alate::config::{Config, Heartbeat, Permissions};
+    use aphid_alate::daemon::{self, Options};
+    use aphid_alate::gateway::is_listening;
+    use aphid_alate::home::Home;
+
+    let temp = Temp::new("telegram-restart");
+    let home = Home::open_in(&temp.root, "test").expect("open");
+    let sandbox = home.sandbox_file();
+    std::fs::create_dir_all(sandbox.parent().expect("parent")).expect("dirs");
+    std::fs::write(&sandbox, r#"{"version":1,"enabled":false}"#).expect("write");
+    let entry: aphid_core::catalog::ModelEntry = serde_json::from_value(json!({
+        "id": "test-model",
+        "base_url": "http://localhost:8080/v1",
+        "context_window": 32768,
+        "max_tokens": 4096,
+    }))
+    .expect("a valid entry");
+    // The bridge is started here and not by the daemon, because only so can it
+    // be given a Telegram that is not one.
+    let start = async |turn: Turn| {
+        let (stream_fn, script) = scripted([turn]);
+        let running = tokio::spawn(daemon::run(Options {
+            home: home.clone(),
+            config: Config {
+                permissions: Permissions::Allow,
+                heartbeat: Heartbeat {
+                    every: "off".to_owned(),
+                    prompt: None,
+                },
+                ..Config::default()
+            },
+            model: Some(aphid_core::Model::try_from(&entry).expect("a valid model")),
+            stream_fn: Some(stream_fn),
+            sessions_dir: temp.path("sessions"),
+        }));
+        while !is_listening(&home.socket()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (server, _) = Server::bind(&temp.path("notices.sock"), None).expect("bind");
+        let (api, feed) = Fake::new();
+        let bridge = telegram::spawn(Bridge {
+            socket: home.socket(),
+            config: allowed(),
+            api: api.clone(),
+            notices: server.publisher(),
+            #[cfg(feature = "voice")]
+            voice: None,
+        });
+        (running, bridge, api, feed, script)
+    };
+
+    let stuck = Turn::call(
+        "c1",
+        "bash",
+        r#"{"command":"echo reached >> reached; sleep 300"}"#,
+    );
+    let (running, bridge, api, feed, _) = start(stuck).await;
+    feed.send(json!([message(1, MINE, "build it")]))
+        .expect("feed");
+    assert_eq!(api.nth("getUpdates", 1).await["offset"], json!(2));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !home.root().join("reached").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tool runs");
+    bridge.abort();
+    running.abort();
+    let _ = running.await;
+
+    // Telegram says nothing more about it: the bridge had moved past.
+    let (running, bridge, api, _feed, script) = start(Turn::text("Built.")).await;
+    assert_eq!(text(&api.nth("sendMessage", 0).await), "Built.");
+    assert!(script.requests()[0].contains("Interrupted: alate stopped"));
+    bridge.abort();
+    running.abort();
+}
+
+/// An allowed chat that has its session, and the line to feed it.
+async fn attached(
+    temp: &Temp,
+    config: Telegram,
+) -> (
+    Server,
+    UnboundedReceiver<Event>,
+    tokio::task::JoinHandle<()>,
+    Arc<Fake>,
+    UnboundedSender<Value>,
+) {
+    let (api, feed) = Fake::new();
+    let (server, mut events, bridge) = bridge(temp, config, api.clone());
     feed.send(json!([message(1, MINE, "hello")])).expect("feed");
     let Event::Opened { connection } = event(&mut events).await else {
         panic!("attached");
     };
     greet(&server, connection);
-    event(&mut events).await;
+    // The chat holds what it was told until it is greeted, so it is now.
+    accept(&server, &mut events, connection, 1, "hello").await;
+    (server, events, bridge, api, feed)
+}
 
-    server.send(Envelope::from(
-        "s-2",
-        Frame::Message {
-            from: "cron: nightly".to_owned(),
-            text: "not for you".to_owned(),
-        },
-    ));
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_message_goes_on_from_the_part_that_failed() {
+    let temp = Temp::new("telegram-parts");
+    let (server, mut events, bridge, api, _feed) = attached(&temp, allowed()).await;
+    *api.refusals.lock().expect("lock") =
+        [Ok(()), Err(Error::Unreachable("no network".to_owned()))].into();
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        api.calls("sendMessage").is_empty(),
-        "a job reported into somebody else's conversation and this chat said it"
+    let long = format!(
+        "{}\n{}\n{}",
+        "a".repeat(4000),
+        "b".repeat(4000),
+        "c".repeat(10)
     );
+    hand(&server, "reply:s-1:m-1", &long);
+    assert_eq!(
+        delivered(&mut events).await,
+        Request::Delivered {
+            key: "reply:s-1:m-1".to_owned(),
+            error: Some("no network".to_owned()),
+            permanent: false,
+            retry_after: None,
+        }
+    );
+    // Once more, and then again although it is complete.
+    for _ in 0..2 {
+        hand(&server, "reply:s-1:m-1", &long);
+        assert_eq!(
+            delivered(&mut events).await,
+            Request::delivered("reply:s-1:m-1")
+        );
+    }
+    let began: Vec<char> = api
+        .calls("sendMessage")
+        .iter()
+        .filter_map(|body| text(body).chars().next())
+        .collect();
+    assert_eq!(began, ['a', 'b', 'b'], "the first part went one time");
+    bridge.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daemon_hears_why_telegram_refused() {
+    let temp = Temp::new("telegram-refused");
+    let (server, mut events, bridge, api, _feed) = attached(&temp, allowed()).await;
+    *api.refusals.lock().expect("lock") = [
+        Err(refused(429, "Too Many Requests", Some(17))),
+        Err(refused(403, "bot was blocked by the user", None)),
+    ]
+    .into();
+    for (why, permanent, retry_after) in [
+        ("Too Many Requests", false, Some(17)),
+        ("bot was blocked by the user", true, None),
+    ] {
+        hand(&server, "reply:s-1:m-1", "hello");
+        assert_eq!(
+            delivered(&mut events).await,
+            Request::Delivered {
+                key: "reply:s-1:m-1".to_owned(),
+                error: Some(why.to_owned()),
+                permanent,
+                retry_after,
+            }
+        );
+    }
+    bridge.abort();
+}
+
+/// The words come from the outbox and the calls as they happen. Whichever is
+/// first here, the chat reads the words first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_call_comes_after_the_words_before_it() {
+    let temp = Temp::new("telegram-tools-order");
+    let config = Telegram {
+        tools: true,
+        ..allowed()
+    };
+    let (server, mut events, bridge, api, _feed) = attached(&temp, config).await;
+    let call = |name: &str| Frame::ToolCall {
+        id: name.to_owned(),
+        name: name.to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    let say = |text: &str| Frame::Text {
+        text: text.to_owned(),
+    };
+    for frame in [
+        Frame::TurnStarted,
+        say("I will "),
+        say("look."),
+        call("read"),
+        Frame::TurnStarted,
+        call("bash"),
+        Frame::TurnStarted,
+        say("Now the tests."),
+        call("rg"),
+    ] {
+        server.send(Envelope::from(SESSION, frame));
+    }
+    // The third sign of work is the third turn, so the chat has seen the rest.
+    api.nth("sendChatAction", 2).await;
+    assert!(api.calls("sendMessage").is_empty());
+
+    // What a job says is not what the calls wait for.
+    hand(&server, "call:s-9:m-1:c1", "From a job.");
+    delivered(&mut events).await;
+    hand(&server, "reply:s-1:m-1", "I will look.");
+    delivered(&mut events).await;
+    hand(&server, "reply:s-1:m-2", "Now the tests.");
+    delivered(&mut events).await;
+    // The other way round: the message, and then its words.
+    hand(&server, "reply:s-1:m-3", "Done.");
+    delivered(&mut events).await;
+    for frame in [Frame::TurnStarted, say("Done."), call("ls")] {
+        server.send(Envelope::from(SESSION, frame));
+    }
+    api.nth("sendMessage", 7).await;
+
+    let said: Vec<String> = api.calls("sendMessage").iter().map(text).collect();
+    let wanted = [
+        "From a job.",
+        "I will look.",
+        "read",
+        "bash",
+        "Now the tests.",
+        "rg",
+        "Done.",
+        "ls",
+    ];
+    assert_eq!(said.len(), wanted.len(), "{said:?}");
+    for (said, wanted) in said.iter().zip(wanted) {
+        assert!(said.contains(wanted), "{said:?} is not {wanted:?}");
+    }
+    bridge.abort();
+}
+
+/// Whoever presses a button must have been sent all of what they allow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_question_has_its_buttons_under_the_last_part() {
+    let temp = Temp::new("telegram-long-question");
+    let (api, _feed) = Fake::new();
+    let (server, mut events, bridge) = bridge(&temp, allowed(), api.clone());
+    let Event::Opened { connection } = event(&mut events).await else {
+        panic!("attached");
+    };
+    greet(&server, connection);
+
+    let command = format!("echo {}; rm -rf build", "x".repeat(9_000));
+    let chat = format!("telegram: {MINE}");
+    let whole = |parts: &[Value]| -> String { parts.iter().map(text).collect() };
+    let buttons = |parts: &[Value]| -> Vec<bool> {
+        parts
+            .iter()
+            .map(|part| part.get("reply_markup").is_some())
+            .collect()
+    };
+
+    // While the tool waits.
+    server.send(Envelope::daemon(Frame::Confirm {
+        id: 3,
+        tool: "bash".to_owned(),
+        summary: command.clone(),
+        risk: Risk::Destructive,
+        to: Some(chat.clone()),
+        until: None,
+    }));
+    // A line for who asks, and then the command, which has no better place to
+    // be cut.
+    api.nth("sendMessage", 3).await;
+    let live = api.calls("sendMessage");
+    assert!(whole(&live).contains(&command));
+    assert_eq!(buttons(&live), [false, false, false, true]);
+
+    // And from the outbox, where the second part fails the first time.
+    let deferred = |key: &str| {
+        let question = Question {
+            id: 3,
+            tool: "bash".to_owned(),
+            summary: command.clone(),
+            risk: Risk::Destructive,
+            until: chrono::Utc::now(),
+        };
+        server.hand_question(&chat, key, Some("cron: sweep"), "bash waits", question)
+    };
+    api.refusals
+        .lock()
+        .expect("lock")
+        .extend([Ok(()), Err(refused(500, "try again", None))]);
+    assert!(deferred("question:3").is_some());
+    let failed = delivered(&mut events).await;
+    assert!(
+        matches!(
+            &failed,
+            Request::Delivered {
+                error: Some(_),
+                permanent: false,
+                ..
+            }
+        ),
+        "{failed:?}"
+    );
+    assert!(deferred("question:3").is_some());
+    assert_eq!(
+        delivered(&mut events).await,
+        Request::delivered("question:3")
+    );
+    // The part that failed is in here twice.
+    let mut parts = api.calls("sendMessage").split_off(4);
+    parts.remove(1);
+    let said = whole(&parts);
+    assert!(said.contains(&command));
+    assert!(said.contains("cron: sweep"), "{said}");
+    assert!(said.contains("You can answer until"), "{said}");
+    assert_eq!(buttons(&parts), [false, false, false, true]);
 
     bridge.abort();
 }

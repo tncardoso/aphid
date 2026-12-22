@@ -10,6 +10,13 @@ pre-commit:
 build:
     cargo build -j 4
 
+# One binary holds both: the alate is the `aphid alate` subcommand. Extra
+# arguments go to cargo, as in `just install --features telegram,voice`.
+#
+# Install aphid and alate into ~/.cargo/bin
+install *ARGS:
+    cargo install --path crates/aphid-cli --locked -j 4 {{ARGS}}
+
 # Build vhs gifs for the landing page
 gifs: gif-aphid gif-alate gif-colony
 

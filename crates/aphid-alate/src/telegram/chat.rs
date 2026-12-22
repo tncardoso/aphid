@@ -12,30 +12,29 @@
 //! `aphid alate attach`, not in a chat. A tool call gets one short announcement
 //! per turn, edited as further calls of the same turn arrive.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::PoisonError;
 
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender, WeakUnboundedSender};
 
-use super::{LIMIT, Shared, chunks};
-use crate::gateway::Client;
+use super::{LIMIT, Part, Shared, chunks, voice};
+use crate::gateway::question::until;
 use crate::gateway::wire::{Envelope, Frame, Request, Risk};
+use crate::gateway::{Ask, Client, Unaccepted};
 
 /// Attach a connection for `chat` and start serving it.
 ///
 /// # Errors
 ///
 /// Fails when the socket cannot be reached, which means the daemon has gone.
-pub(super) async fn open(chat: i64, shared: Shared) -> std::io::Result<UnboundedSender<Request>> {
+pub(super) async fn open(chat: i64, shared: Shared) -> std::io::Result<UnboundedSender<Ask>> {
     // Named, so `/sessions` says which chat a conversation belongs to rather
-    // than showing several rows that all say the same word.
-    let client = Client::connect_as_with_attachments(
-        &shared.socket,
-        Some(&format!("telegram: {chat}")),
-        true,
-    )
-    .await?;
+    // than showing several rows that all say the same word. Durable, so what
+    // was said here before a restart is answered here after it.
+    let client = Client::connect_durable(&shared.socket, &name(chat), true).await?;
     tracing::info!(chat, "telegram: chat connected");
     let (sender, requests) = mpsc::unbounded_channel();
     tokio::spawn(serve(
@@ -44,10 +43,12 @@ pub(super) async fn open(chat: i64, shared: Shared) -> std::io::Result<Unbounded
             shared,
             session: None,
             waiting: VecDeque::new(),
-            reply: String::new(),
-            running: false,
-            told: None,
+            unaccepted: Unaccepted::default(),
+            later: sender.downgrade(),
             tool: None,
+            behind: VecDeque::new(),
+            said: false,
+            early: 0,
         },
         client,
         requests,
@@ -68,19 +69,38 @@ struct Chat {
     /// prompt sent in the same breath as the attach carries no session and is
     /// dropped by the daemon. Held here, it is asked once there is somewhere to
     /// ask it of.
-    waiting: VecDeque<Request>,
-    /// What the agent has said this turn. Sent whole when the turn ends.
-    reply: String,
-    /// Whether a run is in flight, which is what decides if a permission
-    /// question is this chat's to answer.
-    running: bool,
-    /// The last failure the chat was told about.
-    ///
-    /// A turn that fails ends the run as well, and both frames carry the same
-    /// sentence. Held so the chat is told one time.
-    told: Option<String>,
+    waiting: VecDeque<Ask>,
+    /// What went down the socket and is not on the daemon's disk yet.
+    unaccepted: Unaccepted,
+    /// Where work that takes a while puts its answer. Weak, so that this chat
+    /// still ends when the poll loop lets go of it.
+    later: WeakUnboundedSender<Ask>,
     /// The tool-call announcement being edited, when one is open.
     tool: Option<ToolNote>,
+    /// What was seen live and has to wait for a message. Empty when `tools` is
+    /// off.
+    ///
+    /// The words of a turn come from the outbox and its tool calls come as
+    /// they happen, so a call can be here before the words it follows. It
+    /// waits for them, or the chat would read the two the wrong way round.
+    behind: VecDeque<Behind>,
+    /// Whether this turn was seen to say something.
+    said: bool,
+    /// Messages that came before the words were seen to stream. The two take
+    /// different ways to this chat.
+    early: u32,
+}
+
+/// Something in the line behind a message.
+enum Behind {
+    /// The agent said something in this turn, and it is not here yet.
+    Reply,
+    /// A turn began, and its calls get an announcement of their own.
+    Turn,
+    Call {
+        name: String,
+        arguments: String,
+    },
 }
 
 /// The one announcement a turn's tool calls share.
@@ -98,7 +118,7 @@ struct ToolNote {
 }
 
 /// One chat, until the daemon hangs up or the bridge stops.
-async fn serve(mut chat: Chat, mut client: Client, mut requests: UnboundedReceiver<Request>) {
+async fn serve(mut chat: Chat, mut client: Client, mut requests: UnboundedReceiver<Ask>) {
     loop {
         tokio::select! {
             request = requests.recv() => match request {
@@ -106,6 +126,27 @@ async fn serve(mut chat: Chat, mut client: Client, mut requests: UnboundedReceiv
                 Some(request) => chat.hold(request),
             },
             envelope = client.recv() => match envelope {
+                Ok(Some(Envelope { frame: Frame::Deliver { key, from, text, question }, .. })) => {
+                    let answer = match question {
+                        None => chat.deliver(key, &text, None).await,
+                        Some(question) => {
+                            let text = asks(
+                                from.as_deref(),
+                                &question.tool,
+                                &question.summary,
+                                question.risk,
+                                Some(question.until),
+                            );
+                            chat.deliver(key, &text, Some(question.id)).await
+                        }
+                    };
+                    // Straight down the socket and not behind what waits for a
+                    // session: the message is for this chat, whichever
+                    // conversation it is in.
+                    if client.send(&answer).await.is_err() {
+                        break;
+                    }
+                }
                 Ok(Some(envelope)) => chat.apply(envelope).await,
                 // The daemon closed, or the connection broke. Either way there
                 // is nothing more to translate.
@@ -120,9 +161,6 @@ async fn serve(mut chat: Chat, mut client: Client, mut requests: UnboundedReceiv
             break;
         }
     }
-
-    // Whatever was said before the daemon went is still worth sending.
-    chat.flush().await;
 }
 
 impl Chat {
@@ -130,12 +168,22 @@ impl Chat {
     ///
     /// A daemon always greets, so this queue is short. The limit is there for
     /// the day one does not: a chat that is never greeted must not grow a queue
-    /// for as long as the alate runs.
-    fn hold(&mut self, request: Request) {
+    /// for as long as the alate runs. Dropping a message tells the poll loop
+    /// that it is not safe, and Telegram still has it.
+    fn hold(&mut self, ask: Ask) {
         const WAITING: usize = 32;
 
-        if self.waiting.len() < WAITING {
-            self.waiting.push_back(request);
+        // The poll loop says a message again when it hears nothing.
+        if let Some(held) = self
+            .waiting
+            .iter_mut()
+            .find(|held| keyed(&held.request) && held.request == ask.request)
+        {
+            *held = ask;
+        } else if self.waiting.len() < WAITING {
+            self.waiting.push_back(ask);
+        } else {
+            tracing::warn!(chat = self.id, "telegram: too much waits for a session");
         }
     }
 
@@ -145,9 +193,10 @@ impl Chat {
     /// somebody typed before the greeting or after it.
     async fn drain(&mut self, client: &mut Client) -> bool {
         while self.session.is_some() {
-            let Some(request) = self.waiting.pop_front() else {
+            let Some(ask) = self.waiting.pop_front() else {
                 return true;
             };
+            let request = self.unaccepted.sent(ask);
             let moving = request == Request::New;
             if client.send(&request).await.is_err() {
                 return false;
@@ -173,12 +222,13 @@ impl Chat {
             Frame::Hello { .. } => self.session = envelope.session,
 
             // A replay is starting, so this connection has been pointed at
-            // another conversation. What was buffered belongs to the last one.
+            // another conversation. What was seen live belongs to the last one.
             Frame::HistoryStart { .. } => {
                 self.session = None;
-                self.reply.clear();
-                self.running = false;
                 self.tool = None;
+                self.behind.clear();
+                self.said = false;
+                self.early = 0;
             }
             // The replay itself is dropped — a chat has the old messages
             // already — and its end is where the new session gets its name.
@@ -187,24 +237,51 @@ impl Chat {
                 self.say("a new conversation").await;
             }
 
+            Frame::Accepted { key } => self.unaccepted.accepted(&key),
+
+            // Off this task, as an upload is: both take seconds, and what the
+            // chat says meanwhile has to reach the daemon.
+            Frame::Recording { key, file } => {
+                let (shared, chat, later) = (self.shared.clone(), self.id, self.later.clone());
+                tokio::spawn(async move {
+                    let heard = voice::read(chat, &file, &shared).await;
+                    if let Some(later) = later.upgrade() {
+                        let _ = later.send(Request::RecordingResult { key, heard }.into());
+                    }
+                });
+            }
+
             Frame::TurnStarted if mine => {
-                self.running = true;
-                self.told = None;
-                self.tool = None;
+                self.said = false;
+                if self.behind.is_empty() {
+                    self.tool = None;
+                } else {
+                    self.behind.push_back(Behind::Turn);
+                }
                 self.typing().await;
             }
-            // Held, not sent. Telegram takes about one message a second for a
-            // chat, and a message for each delta would be throttled within a
-            // sentence. One message a turn also reads better on a phone.
-            Frame::Text { text } if mine => self.reply.push_str(&text),
+            // Only to know that a message is on its way. The words themselves
+            // come with `Frame::Deliver`, whole, whether or not this chat was
+            // there to see them stream.
+            Frame::Text { text } if mine && self.shared.tools => {
+                if !self.said && !text.trim().is_empty() {
+                    self.said = true;
+                    if self.early > 0 {
+                        self.early -= 1;
+                    } else {
+                        self.behind.push_back(Behind::Reply);
+                    }
+                }
+            }
 
             Frame::ToolCall {
                 name, arguments, ..
             } if mine && self.shared.tools => {
-                // Before the line, so what the agent said stays ahead of what
-                // it then did.
-                self.flush().await;
-                self.tool_call(&name, &arguments).await;
+                if self.behind.is_empty() {
+                    self.tool_call(&name, &arguments).await;
+                } else {
+                    self.behind.push_back(Behind::Call { name, arguments });
+                }
             }
 
             Frame::Attachment {
@@ -213,87 +290,141 @@ impl Chat {
                 data,
                 caption,
             } if mine => {
-                let result = base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .map_err(|error| format!("invalid attachment data: {error}"));
-                let result = match result {
-                    Ok(data) => self
-                        .shared
-                        .api
-                        .document(self.id, name, data, caption)
-                        .await
-                        .map(|_| ()),
-                    Err(error) => Err(error),
-                };
-                self.hold(Request::AttachmentResult {
-                    id,
-                    error: result.err(),
+                let (shared, chat, later) = (self.shared.clone(), self.id, self.later.clone());
+                tokio::spawn(async move {
+                    let result = base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|error| format!("invalid attachment data: {error}"));
+                    let result = match result {
+                        Ok(data) => shared
+                            .api
+                            .document(chat, name, data, caption)
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error),
+                    };
+                    if let Some(later) = later.upgrade() {
+                        let error = result.err();
+                        let _ = later.send(Request::AttachmentResult { id, error }.into());
+                    }
                 });
             }
 
-            Frame::TurnEnded { error, .. } if mine => {
-                self.tool = None;
-                self.flush().await;
-                self.failed(error).await;
+            // What the turn said and how the run failed are messages, and come
+            // with `Frame::Deliver`.
+            Frame::RunEnded { .. } if mine => {
+                // All the words were seen by now, or were missed by a chat
+                // that fell behind.
+                self.early = 0;
             }
-            Frame::RunEnded { error, .. } if mine => {
-                self.running = false;
-                self.tool = None;
-                self.flush().await;
-                self.failed(error).await;
-            }
-
-            // Straight out, and not through `self.reply`: that buffer is only
-            // flushed by the end of a turn, and there is no turn here. A job
-            // wrote this in a session of its own and the text is all there is
-            // — the prompt it ran is what has to make the message make sense.
-            Frame::Message { text, .. } if mine => self.say(&text).await,
 
             // Only this session's. A notice from the daemon reaches every
             // client, and forwarding those would put every start-up problem in
             // every chat.
             Frame::Notice { text } if mine => self.say(&format!("note: {text}")).await,
 
-            // A permission question is the daemon's and goes to everybody, so
-            // the run in flight is what says whose it is. With nothing running
-            // here, a terminal or the timeout answers it instead.
+            // A permission question goes to everybody, and says whose it is.
+            // One that has stopped waiting comes with `Frame::Deliver`.
             Frame::Confirm {
                 id,
                 tool,
                 summary,
                 risk,
-            } if self.running => self.ask(id, &tool, &summary, risk).await,
+                to: Some(to),
+                until: None,
+            } if to == name(self.id) => {
+                let text = asks(None, &tool, &summary, risk, None);
+                self.ask(id, &text).await;
+            }
 
             _ => {}
         }
     }
 
-    /// Say what went wrong, unless it has been said already.
+    /// Bring a message to the chat, in as many pieces as it takes, and say
+    /// what came of it.
     ///
-    /// A failed turn ends the run too, so the same sentence arrives twice. It
-    /// is still worth taking from both: a run that fails before any turn ends
-    /// has only the second one to say it.
-    async fn failed(&mut self, error: Option<String>) {
-        let Some(error) = error else {
-            return;
-        };
-        if self.told.as_ref() == Some(&error) {
-            return;
+    /// One message for each turn, and not one for each delta. Telegram takes
+    /// about one a second for a chat, and would throttle the rest within a
+    /// sentence. It also reads better on a phone.
+    ///
+    /// With a `question`, the last piece has its buttons. Not before that:
+    /// whoever presses one has then been sent all of it.
+    async fn deliver(&mut self, key: String, text: &str, question: Option<u64>) -> Request {
+        let known = self.parts().get(&self.id).cloned();
+        let mut part = known.filter(|part| part.key == key).unwrap_or(Part {
+            key: key.clone(),
+            gone: 0,
+        });
+        let chunks = chunks(text, LIMIT);
+        if part.gone >= chunks.len() {
+            // Asked again before the answer to the last time was heard.
+            return Request::delivered(key);
         }
-        tracing::error!(chat = self.id, %error, "telegram: turn failed");
-        self.say(&format!("error: {error}")).await;
-        self.told = Some(error);
+        let last = chunks.len() - 1;
+        for (index, chunk) in chunks.into_iter().enumerate().skip(part.gone) {
+            let buttons = question.filter(|_| index == last);
+            let sent = self
+                .shared
+                .api
+                .call("sendMessage", self.piece(chunk, buttons))
+                .await;
+            if let Err(error) = sent {
+                tracing::warn!(chat = self.id, %error, "telegram: message not sent");
+                let permanent = error.permanent();
+                if permanent {
+                    self.caught_up(&key).await;
+                }
+                return Request::Delivered {
+                    key,
+                    permanent,
+                    retry_after: error.retry_after(),
+                    error: Some(error.to_string()),
+                };
+            }
+            // After each one, and kept when the message is complete.
+            part.gone += 1;
+            self.parts().insert(self.id, part.clone());
+        }
+        self.caught_up(&key).await;
+        Request::delivered(key)
     }
 
-    /// Send what the agent has said, in as many messages as it takes.
-    async fn flush(&mut self) {
-        let reply = std::mem::take(&mut self.reply);
-        let reply = reply.trim();
-        if reply.is_empty() {
+    fn parts(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Part>> {
+        self.shared
+            .parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Show the tool calls that waited for a message, up to the next one that
+    /// something waits for.
+    async fn caught_up(&mut self, key: &str) {
+        // Only what this conversation said was seen streaming. A job, or the
+        // conversation before this one, is nothing that a call waits for.
+        let ours = self
+            .session
+            .as_ref()
+            .is_some_and(|session| key.starts_with(&format!("reply:{session}:")));
+        if !ours {
             return;
         }
-        for chunk in chunks(reply, LIMIT) {
-            self.say(chunk).await;
+        // The line always begins with a message, because nothing waits when
+        // there is none.
+        if self.behind.pop_front().is_none() {
+            self.early += u32::from(self.shared.tools);
+            return;
+        }
+        while let Some(behind) = self
+            .behind
+            .pop_front_if(|behind| !matches!(behind, Behind::Reply))
+        {
+            match behind {
+                Behind::Turn => self.tool = None,
+                Behind::Call { name, arguments } => self.tool_call(&name, &arguments).await,
+                Behind::Reply => {}
+            }
         }
     }
 
@@ -372,21 +503,36 @@ impl Chat {
         .await;
     }
 
-    /// Put a permission question to the chat, with its answers as buttons.
-    async fn ask(&self, id: u64, tool: &str, summary: &str, risk: Risk) {
-        let text = format!("{tool} wants to run ({}):\n{summary}", word(risk));
-        self.send(json!({
-            "chat_id": self.id,
-            "text": text,
-            "reply_markup": {
+    /// Put a question to the chat while the tool waits for it.
+    ///
+    /// Given up on when a piece does not arrive. Buttons under half a command
+    /// would ask for a yes to something nobody has read, and the question comes
+    /// again as a message when the tool stops waiting.
+    async fn ask(&self, id: u64, text: &str) {
+        let chunks = chunks(text, LIMIT);
+        let last = chunks.len().saturating_sub(1);
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let piece = self.piece(chunk, (index == last).then_some(id));
+            if let Err(error) = self.shared.api.call("sendMessage", piece).await {
+                tracing::warn!(chat = self.id, %error, "telegram: question not sent");
+                return;
+            }
+        }
+    }
+
+    /// One message, with the answers to a question as buttons when it ends one.
+    fn piece(&self, text: &str, question: Option<u64>) -> Value {
+        let mut body = json!({ "chat_id": self.id, "text": text });
+        if let Some(id) = question {
+            body["reply_markup"] = json!({
                 "inline_keyboard": [[
                     { "text": "Allow", "callback_data": format!("a:{id}") },
                     { "text": "Allow always", "callback_data": format!("A:{id}") },
                     { "text": "Deny", "callback_data": format!("d:{id}") },
                 ]]
-            }
-        }))
-        .await;
+            });
+        }
+        body
     }
 
     /// `sendMessage`, without a `parse_mode`.
@@ -407,6 +553,40 @@ impl Chat {
     async fn call(&self, method: &'static str, body: Value) {
         let _ = self.shared.api.call(method, body).await;
     }
+}
+
+/// What the client of a chat calls itself.
+fn name(chat: i64) -> String {
+    format!("telegram: {chat}")
+}
+
+/// A question, as the chat reads it.
+fn asks(
+    from: Option<&str>,
+    tool: &str,
+    summary: &str,
+    risk: Risk,
+    waits: Option<DateTime<Utc>>,
+) -> String {
+    let from = from.map_or_else(String::new, |from| format!("{from}\n"));
+    let waits = waits.map_or_else(String::new, |at| {
+        format!(
+            "\n\nIt did not run, and runs only if you allow it. You can answer until {}.",
+            until(at)
+        )
+    });
+    format!(
+        "{from}{tool} wants to run ({}):\n{summary}{waits}",
+        word(risk)
+    )
+}
+
+/// Whether saying a request again is the same request.
+fn keyed(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Prompt { key: Some(_), .. } | Request::Recording { .. }
+    )
 }
 
 /// A word for how much damage a tool could do.

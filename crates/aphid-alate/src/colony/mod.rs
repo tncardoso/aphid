@@ -35,6 +35,7 @@
 
 mod bridge;
 mod chat;
+mod outgoing;
 pub mod relay;
 pub mod tools;
 

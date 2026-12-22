@@ -209,6 +209,11 @@ Return nothing to change nothing.
 | `#{ history: …, system: …, … }` | From `agent/request`: send a different request. Refer to [The request](#the-request) |
 | `"allow"`, `"deny"` | From `code/permission` |
 
+In an [alate](../alate.md#permissions), a person can approve a call after its run
+ended. The call then goes to `agent/tool-call` again, with an `id` that starts
+with `approved:`. A plugin can refuse it. A plugin that changes its arguments
+stops it, because nobody approved the changed call.
+
 `code/permission` also accepts `"allow_always"` and `"ask"`. Use `"ask"` when
 the plugin has no opinion; the next listener, and finally the user, then
 decides.
@@ -342,8 +347,8 @@ give empty values.
 
 `prompt` is a call, not a value that a listener returns. A listener, a tool
 and a command all use it the same way. The text goes in the queue that a typed line
-goes in, and the terminal UI shows it as a message from the user. Only the
-terminal UI has this queue: in headless mode, `prompt` does nothing.
+goes in, and the terminal UI shows it as a message from the user. In an alate,
+the text goes to the resident session. In headless mode, `prompt` does nothing.
 
 A relative path in `fs_read` and the other file functions starts at the
 workspace. In a coding session the path can go out of the workspace, because the

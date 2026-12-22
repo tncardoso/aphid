@@ -717,3 +717,203 @@ fn renaming_names_the_branch_the_session_is_on() {
         .expect("branch");
     assert_eq!(branch.label.as_deref(), Some("second try"));
 }
+
+#[test]
+fn a_message_written_after_a_torn_line_is_kept() {
+    // A process killed in the middle of a write leaves half a line. What is
+    // written next must not become the other half of it.
+    let temp = Temp::new();
+    let mut transcript = Transcript::new();
+    transcript.push_user("before");
+    let mut store = SessionStore::create(&temp.root, &temp.root, &temp.root, None).expect("create");
+    store.flush(&transcript).expect("flush");
+    let path = store.path().to_path_buf();
+    drop(store);
+    let mut text = std::fs::read_to_string(&path).expect("read");
+    text.push_str(r#"{"kind":"message","role":"Assist"#);
+    std::fs::write(&path, text).expect("tear");
+
+    let mut restored = Transcript::new();
+    let (mut store, _) = SessionStore::resume(&path, None, &mut restored).expect("resume");
+    restored.push_user("after");
+    store.flush(&restored).expect("flush");
+
+    let (_, again) = session::load(&path).expect("load");
+    assert_eq!(texts(&again), ["before", "after"]);
+}
+
+/// An answer that asks for tools, and one that failed.
+fn calling(ids: &[&str]) -> MessageBuffer {
+    let mut meta = AssistantMeta::new(Api::OpenAiCompletions, ProviderId::DEEPSEEK, "m");
+    meta.stop_reason = StopReason::ToolUse;
+    let mut buffer = MessageBuffer::new(meta);
+    for id in ids {
+        let call = buffer.begin_tool_call(*id, "bash");
+        buffer.push_delta(call, "{}");
+    }
+    buffer
+}
+
+fn failing() -> MessageBuffer {
+    let mut meta = AssistantMeta::new(Api::OpenAiCompletions, ProviderId::DEEPSEEK, "m");
+    meta.stop_reason = StopReason::Error;
+    meta.error_message = Some("the line dropped".to_owned());
+    let mut buffer = MessageBuffer::new(meta);
+    let text = buffer.begin_text();
+    buffer.push_delta(text, "half a sen");
+    buffer
+}
+
+fn tip(session: &session::SessionComponent) -> Option<String> {
+    session
+        .with_store(|store| store.tip().map(ToOwned::to_owned))
+        .expect("the store")
+}
+
+#[test]
+fn a_run_is_as_far_as_its_transcript_says() {
+    use session::Progress;
+
+    let temp = Temp::new();
+    let (mut agent, session) = agent_with_session(&temp);
+    let progress = |start: Option<&str>| session::progress(&session, start).expect("read");
+
+    // The first run of a session starts after nothing at all.
+    assert_eq!(progress(None), Progress::NotStarted);
+    flush(&agent, &session);
+    assert_eq!(progress(None), Progress::NotStarted, "a system prompt only");
+
+    agent.transcript_mut().push_user("go");
+    flush(&agent, &session);
+    assert_eq!(progress(None), Progress::Unfinished);
+
+    agent.transcript_mut().commit(calling(&["c1"]));
+    flush(&agent, &session);
+    assert_eq!(progress(None), Progress::Unfinished);
+
+    agent.transcript_mut().push_tool_result(
+        ToolResultMeta::new("c1", "bash"),
+        &[ContentInput::Text("ok")],
+    );
+    flush(&agent, &session);
+    assert_eq!(progress(None), Progress::Unfinished);
+
+    agent.transcript_mut().commit(answer("done"));
+    flush(&agent, &session);
+    assert_eq!(progress(None), Progress::Answered);
+
+    // The next run starts here, and what the one before it said is not its
+    // answer.
+    let start = tip(&session);
+    assert_eq!(progress(start.as_deref()), Progress::NotStarted);
+    agent.transcript_mut().push_user("again");
+    agent.transcript_mut().commit(failing());
+    flush(&agent, &session);
+    assert_eq!(progress(start.as_deref()), Progress::Unfinished);
+}
+
+#[test]
+fn a_call_that_was_never_answered_is_told_why() {
+    let temp = Temp::new();
+    let (mut agent, session) = agent_with_session(&temp);
+    agent.transcript_mut().push_user("go");
+    agent.transcript_mut().commit(calling(&["c1", "c2"]));
+    // The first result was written, and then the process died.
+    agent.transcript_mut().push_tool_result(
+        ToolResultMeta::new("c1", "bash"),
+        &[ContentInput::Text("ok")],
+    );
+    flush(&agent, &session);
+
+    let answered = session::repair(&session, &mut agent, "it was interrupted").expect("repair");
+    assert_eq!(answered, 1);
+    let last = agent.transcript().last().expect("a result");
+    let meta = last.tool_result().expect("a result");
+    assert_eq!(meta.tool_call_id, "c2");
+    assert_eq!(meta.tool_name, "bash");
+    assert!(meta.is_error);
+    assert_eq!(first_text(&last), "it was interrupted");
+
+    // On the disk at once: a second crash must find the same transcript.
+    let path = session.path().expect("path");
+    let (_, stored) = session::load(&path).expect("load");
+    assert_eq!(stored.len(), agent.transcript().len());
+
+    let before = agent.transcript().len();
+    let again = session::repair(&session, &mut agent, "it was interrupted").expect("repair");
+    assert_eq!((again, agent.transcript().len()), (0, before));
+}
+
+#[test]
+fn an_answer_that_failed_is_dropped_before_the_run_goes_on() {
+    let temp = Temp::new();
+    let (mut agent, session) = agent_with_session(&temp);
+    agent.transcript_mut().push_user("go");
+    flush(&agent, &session);
+    let prompt = tip(&session);
+    agent.transcript_mut().commit(failing());
+    agent
+        .transcript_mut()
+        .push_system("a note about the failure");
+    flush(&agent, &session);
+
+    session::repair(&session, &mut agent, "unused").expect("repair");
+    let last = agent.transcript().last().expect("the prompt");
+    assert_eq!(
+        (last.role(), first_text(&last).as_str()),
+        (Role::User, "go")
+    );
+    assert_eq!(tip(&session), prompt, "what comes next follows the prompt");
+
+    // And a resume finds the prompt too, not the failure after it.
+    let (_, stored) = session::load(&session.path().expect("path")).expect("load");
+    assert_eq!(
+        stored.last().map(|message| message.role()),
+        Some(Role::User)
+    );
+}
+
+#[test]
+fn a_run_is_found_again_beside_a_fork_from_the_same_message() {
+    let temp = Temp::new();
+    let (mut agent, session) = agent_with_session(&temp);
+    agent.transcript_mut().push_user("q1");
+    agent.transcript_mut().commit(answer("a1"));
+    flush(&agent, &session);
+    let start = tip(&session);
+    let path = session.path().expect("path");
+
+    // A fork that said something before the run began, in the same file.
+    let fork = |said: &str| {
+        let mut transcript = Transcript::new();
+        let (mut store, _) =
+            SessionStore::resume(&path, start.as_deref(), &mut transcript).expect("resume");
+        transcript.push_user(said);
+        store.flush(&transcript).expect("flush");
+    };
+    fork("before");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let began = chrono::Utc::now();
+    let found = |contents: session::Contents| contents.continued(start.as_deref(), began);
+    assert_eq!(found(session::read(&path).expect("read")), None);
+
+    agent.transcript_mut().push_user("the run");
+    agent.transcript_mut().commit(calling(&["c1"]));
+    flush(&agent, &session);
+    fork("after");
+    assert_eq!(found(session::read(&path).expect("read")), tip(&session));
+}
+
+#[test]
+fn the_first_run_of_a_session_is_found_with_nothing_before_it() {
+    let temp = Temp::new();
+    let began = chrono::Utc::now();
+    let (mut agent, session) = agent_with_session(&temp);
+    flush(&agent, &session);
+    let path = session.path().expect("path");
+    let found = || session::read(&path).expect("read").continued(None, began);
+    assert_eq!(found(), None);
+    agent.transcript_mut().push_user("go");
+    flush(&agent, &session);
+    assert_eq!(found(), tip(&session));
+}

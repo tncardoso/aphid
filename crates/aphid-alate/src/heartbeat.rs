@@ -83,6 +83,12 @@ impl Schedule {
         Some(from + chrono::Duration::from_std(every).unwrap_or(chrono::Duration::zero()))
     }
 
+    /// The line said on a wake.
+    #[must_use]
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
     /// The prompt for a wake that is due now, or nothing.
     ///
     /// Taking it *is* the wake: the clock starts again from `now`, so a wake

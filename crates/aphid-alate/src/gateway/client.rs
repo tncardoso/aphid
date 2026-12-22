@@ -40,30 +40,51 @@ impl Client {
     ///
     /// Fails when nothing is listening.
     pub async fn connect_as(socket: &Path, channel: Option<&str>) -> std::io::Result<Self> {
-        Self::connect_as_with_attachments(socket, channel, false).await
+        Self::announce(
+            socket,
+            &Request::Attach {
+                channel: channel.map(ToOwned::to_owned),
+                attachments: false,
+                durable: false,
+            },
+        )
+        .await
     }
 
-    /// Attach and declare whether this client can receive file attachments.
-    pub async fn connect_as_with_attachments(
+    /// Attach as a bridge: a client that comes back as `channel` after a
+    /// restart, and expects to find what it asked for. `attachments` says
+    /// whether it can receive files.
+    ///
+    /// # Errors
+    ///
+    /// Fails when nothing is listening.
+    pub async fn connect_durable(
         socket: &Path,
-        channel: Option<&str>,
+        channel: &str,
         attachments: bool,
     ) -> std::io::Result<Self> {
+        Self::announce(
+            socket,
+            &Request::Attach {
+                channel: Some(channel.to_owned()),
+                attachments,
+                durable: true,
+            },
+        )
+        .await
+    }
+
+    /// Connect and say so, because connecting alone does not: `is_listening`
+    /// connects too, and an alate must not open a conversation for every check
+    /// that it is awake.
+    async fn announce(socket: &Path, attach: &Request) -> std::io::Result<Self> {
         let stream = UnixStream::connect(socket).await?;
         let (reader, writer) = stream.into_split();
         let mut client = Self {
             lines: BufReader::new(reader).lines(),
             writer,
         };
-        // Announce, because connecting alone does not: `is_listening` connects
-        // too, and an alate must not open a conversation for every check that
-        // it is awake.
-        client
-            .send(&Request::Attach {
-                channel: channel.map(ToOwned::to_owned),
-                attachments,
-            })
-            .await?;
+        client.send(attach).await?;
         Ok(client)
     }
 

@@ -225,6 +225,8 @@ mod tests {
                 tool: "bash".to_owned(),
                 summary: "rm -rf /".to_owned(),
                 risk: crate::gateway::wire::Risk::Destructive,
+                to: None,
+                until: None,
             },
             1.,
         );

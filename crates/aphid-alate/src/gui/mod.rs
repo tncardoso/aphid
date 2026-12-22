@@ -1345,16 +1345,22 @@ impl AlateView {
                                 .font_weight(FontWeight::BOLD)
                                 .child(format!("Allow {}?", confirm.tool)),
                         )
+                        .child(div().my_2().text_xs().text_color(rgb(MUTED)).child(
+                            match confirm.until {
+                                Some(at) => format!(
+                                    "it {risk}; it waits for you until {}",
+                                    crate::gateway::question::until(at)
+                                ),
+                                None => format!("it {risk}"),
+                            },
+                        ))
+                        // All of it can be read, however long it is.
                         .child(
                             div()
+                                .id("summary")
                                 .my_2()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(format!("it {risk}")),
-                        )
-                        .child(
-                            div()
-                                .my_2()
+                                .max_h(px(320.))
+                                .overflow_y_scroll()
                                 .whitespace_normal()
                                 .child(confirm.summary.clone()),
                         )
@@ -1363,6 +1369,13 @@ impl AlateView {
                                 .flex()
                                 .justify_end()
                                 .gap_2()
+                                .child(Button::new("later").ghost().label("Later").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.model.later();
+                                        this.focus_composer(window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
                                 .child(Button::new("deny").danger().label("Deny").on_click(
                                     cx.listener(|this, _, window, cx| {
                                         this.answer(Answer::Deny, window, cx);

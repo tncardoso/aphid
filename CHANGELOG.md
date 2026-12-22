@@ -26,9 +26,93 @@
   `try_parse_json` reads JSON that a crash may have cut.
 - **A plugin can raise its own limits** with `const max_operations`,
   `max_string_size`, `max_array_size` and `max_map_size`.
+- **An alate does not lose its work when it stops.** An alate now writes each
+  prompt, chat message, mention, heartbeat and job to `alate.db` before it runs
+  it. If the alate stops during a run, the next start continues that run in the
+  same session. A tool call that was interrupted is not repeated: the agent is
+  told to check what it did. After three attempts the alate gives up and says
+  so.
+- **An alate answers colony messages that it missed.** A mention or a direct
+  message from a time when the alate was stopped, or not connected, wakes the
+  agent when it comes back. The missed messages of one group become one run.
+- **Jobs, heartbeats and colony messages try again when the provider fails**,
+  after one minute and then after five minutes. Follow-ups do the same. If you
+  write in the conversation before that, the new attempt starts immediately.
+- **An alate can come back to something one time.** The `cron` tool takes `at`:
+  a local date and time, or a wait such as `+2h`. The follow-up runs in the
+  conversation that made it, also after a restart or after `/new`. If that
+  conversation was in a terminal that closed, the follow-up runs in a session of
+  its own, like a job. The tool with no arguments lists the jobs and the
+  follow-ups.
+- **An alate does not lose its answers.** An alate now writes each Telegram
+  answer, each `send_message` and each `colony_send` to `alate.db` before it
+  sends it. If Telegram, the terminal or the colony is not there, the message
+  waits and is sent later, in order. The alate tries for seven days and then
+  says that it gave up. After a crash you can see a message two times.
+- **You can answer a permission question of an alate later.** If nobody answers
+  in five minutes, or nobody is there, the call does not run and the question
+  stays open for 24 hours. The Telegram chat gets it as a message, and a
+  terminal or a window that attaches later shows it. The conversation continues.
+  When you allow the call, the alate runs exactly that call, one time, and the
+  agent gets the result. This is also true after a restart. Nothing runs without
+  an answer.
+- **`/questions` in the terminal and the window of an alate** shows the oldest
+  open permission question. `l` in the terminal and **Later** in the window put
+  a question aside without an answer.
+- **A client of the gateway can send a prompt with a `key`**, and gets
+  `accepted` when the prompt is on the disk. A client can also attach as
+  `durable`. It then finds its session again, and gets each complete answer in a
+  `deliver` frame, which it answers with `delivered`. The new `settled` frame
+  says that a permission question is no longer open.
+
+### Changed
+
+- **A permission question of an alate that nobody answers is not refused
+  immediately.** Before, it was refused after five minutes, or at once when
+  nobody was attached.
+- **A permission question shows the full call**, also what `write` and `edit`
+  put in the file. A long one comes to Telegram in more than one message, with
+  the buttons below the last.
+- **A Telegram chat gets the permission questions of its own conversation and of
+  the jobs that it scheduled**, and no others.
+- **Messages that arrive during a run of an alate become one prompt.** Before,
+  each one started a run of its own.
+- **`send_message` and `colony_send` say what became of the message**: said,
+  kept for later, or refused and why. Before, `colony_send` did not wait for the
+  colony, and a chat that was away was an error.
+- **A job of an alate has one run at a time.** If it comes due again during its
+  run, one occurrence waits and the alate skips the others. Before, a second
+  run started beside the first.
+- **When a terminal detaches from an alate, the prompts that wait are
+  cancelled**, and it is the same after a crash. The Telegram bot and the colony
+  bridge are different: their work continues without them.
+- **The `cron` tool of an alate removes a job only with `off`.** Before, a call
+  with a name and no schedule also removed the job. Now such a call is an error.
+- **A client of the gateway can have a name of 200 characters.** Before, the name
+  was cut at 32. A list of sessions still shows the first 32.
+- **An alate does not start when `alate.db` is damaged or a newer aphid wrote
+  it.** The message gives the file and the cause.
 
 ### Fixed
 
+- **An old permission button cannot approve a new command.** Before, an alate
+  counted its questions from the start again after a restart, so a button in an
+  old Telegram message could answer a different question.
+- **`prompt` in a plugin reaches the agent of an alate.** Before, the text was
+  shown to the clients and the agent did not get it. It now goes to the resident
+  session.
+- **A job of an alate that was stopped during its run is not lost.** Before, the
+  job was marked as done when it started, and it did not run again.
+- **The Telegram bot does not lose a message when the alate stops.** Before, a
+  message that waited for the agent was lost.
+- **A job from a colony group with a long name answers in that group.** Before,
+  the name was cut, and the answer went to a group with the cut name. If the
+  name on an older job can mean more than one group, the job now gets an error
+  and nothing is said.
+- **A job from a direct conversation in a colony does not answer the wrong
+  person** when two persons have the same name. It gets an error.
+- **A session file that a crash cut keeps the next message.** Before, the next
+  message joined the cut line, and both were lost.
 - **A plugin gets one call at a time.** A tool, a listener and a tick of the
   same plugin could run at the same time, and a change one of them made to the
   memory of the plugin could be lost. Now a call waits until the call before it

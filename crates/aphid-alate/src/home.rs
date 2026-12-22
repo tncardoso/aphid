@@ -10,6 +10,7 @@
 //!   memory/         the memory: one markdown file for each path
 //!   cron.json       the jobs it has scheduled for itself
 //!   state.json      when the heartbeat last woke
+//!   alate.db        what it was asked to do, and what it must still send
 //!   gateway.sock    the socket clients attach to
 //!   alate.log       every frame the gateway sent, for the hours nobody watched
 //!   .aphid/         skills and plugins, found the ordinary way
@@ -235,6 +236,12 @@ impl Home {
     #[must_use]
     pub fn cron_file(&self) -> PathBuf {
         self.root.join("cron.json")
+    }
+
+    /// The events, the runs and the messages, which must outlive the process.
+    #[must_use]
+    pub fn database(&self) -> PathBuf {
+        self.root.join("alate.db")
     }
 
     #[must_use]

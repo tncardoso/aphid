@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 
 use aphid_core::{Json, Usage};
+use chrono::{DateTime, Utc};
 
 use crate::gateway::wire::{Answer, Envelope, Frame, Request, Risk, TreeInfo};
 use crate::sessions::Info;
@@ -266,6 +267,8 @@ pub struct Confirm {
     pub tool: String,
     pub summary: String,
     pub risk: Risk,
+    /// The call did not run, and runs after all when it is allowed before this.
+    pub until: Option<DateTime<Utc>>,
 }
 
 /// The sessions the daemon last reported.
@@ -296,7 +299,10 @@ pub struct Model {
     /// The conversation a replay is filling, if one is arriving.
     filling: Option<String>,
     pub status: Status,
+    /// The question on screen. It is one of `questions`.
     pub confirm: Option<Confirm>,
+    /// The questions that nobody has answered yet, the oldest first.
+    questions: Vec<Confirm>,
     pub sessions: Sessions,
     /// The sessions and their branches, as the daemon last drew them.
     pub trees: Vec<TreeInfo>,
@@ -324,6 +330,7 @@ impl Model {
             filling: None,
             status: Status::default(),
             confirm: None,
+            questions: Vec::new(),
             sessions: Sessions::default(),
             trees: Vec::new(),
             forking: false,
@@ -379,6 +386,7 @@ impl Model {
         self.current.clear();
         self.filling = None;
         self.confirm = None;
+        self.questions.clear();
         self.status.running = false;
     }
 
@@ -397,9 +405,7 @@ impl Model {
         if let Some(command) = line.strip_prefix('/') {
             return self.command(command);
         }
-        vec![Request::Prompt {
-            text: line.to_owned(),
-        }]
+        vec![Request::prompt(line)]
     }
 
     /// Run one `/` command.
@@ -408,6 +414,13 @@ impl Model {
         let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
         match name {
             "sessions" => vec![Request::Sessions],
+            "questions" => {
+                self.confirm = self.questions.first().cloned();
+                if self.confirm.is_none() {
+                    self.note("no question is open");
+                }
+                Vec::new()
+            }
             "new" => vec![Request::New],
             "tree" => vec![Request::Tree],
             "fork" if !rest.trim().is_empty() => self.fork(rest.trim()),
@@ -448,7 +461,8 @@ impl Model {
                 Vec::new()
             }
             _ => {
-                let text = format!("no command /{name}; try /sessions, /new, /clear or /log");
+                let text =
+                    format!("no command /{name}; try /sessions, /new, /questions, /clear or /log");
                 self.view().push(Entry::Notice(text));
                 Vec::new()
             }
@@ -494,10 +508,31 @@ impl Model {
         let Some(confirm) = self.confirm.take() else {
             return Vec::new();
         };
+        self.questions.retain(|question| question.id != confirm.id);
+        self.more_questions();
         vec![Request::Answer {
             id: confirm.id,
             decision,
         }]
+    }
+
+    /// Put the question on screen aside. It stays open.
+    pub fn later(&mut self) {
+        if self.confirm.take().is_some() {
+            self.more_questions();
+        }
+    }
+
+    /// Say that others wait, and do not put the next one on screen: the click
+    /// that answered the last one can come twice.
+    fn more_questions(&mut self) {
+        let count = self.questions.len();
+        if count > 0 {
+            self.note(format!(
+                "{count} open question{}: /questions shows the oldest",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
     }
 
     /// Say a line to the conversation on screen, from the window itself.
@@ -582,13 +617,38 @@ impl Model {
                 tool,
                 summary,
                 risk,
+                to: _,
+                until,
             } => {
-                self.confirm = Some(Confirm {
+                let confirm = Confirm {
                     id,
                     tool,
                     summary,
                     risk,
-                });
+                    until,
+                };
+                // Said again when the tool stops waiting. One that was put
+                // aside stays there.
+                match self.questions.iter_mut().find(|known| known.id == id) {
+                    Some(known) => {
+                        *known = confirm.clone();
+                        if let Some(shown) = self.confirm.as_mut().filter(|shown| shown.id == id) {
+                            *shown = confirm;
+                        }
+                    }
+                    None => {
+                        self.questions.push(confirm.clone());
+                        self.confirm.get_or_insert(confirm);
+                    }
+                }
+            }
+            Frame::Settled { id } => {
+                self.questions.retain(|question| question.id != id);
+                if self.confirm.as_ref().is_some_and(|shown| shown.id == id) {
+                    self.confirm = None;
+                    self.note("that question is no longer open");
+                    self.more_questions();
+                }
             }
             // Everything below belongs to a conversation, and is written into
             // that conversation's pane whether or not it is on screen.
@@ -867,6 +927,8 @@ mod tests {
                 tool: "bash".to_owned(),
                 summary: "rm -rf /".to_owned(),
                 risk: Risk::Destructive,
+                to: None,
+                until: None,
             },
         ));
         assert_eq!(model.confirm.as_ref().map(|confirm| confirm.id), Some(7));
@@ -878,6 +940,37 @@ mod tests {
             }]
         );
         assert!(model.confirm.is_none(), "answering closes the question");
+    }
+
+    #[test]
+    fn questions_wait_behind_each_other_and_one_that_is_over_goes() {
+        let mut model = model();
+        let confirm = |id| {
+            Envelope::daemon(Frame::Confirm {
+                id,
+                tool: "bash".to_owned(),
+                summary: "rm -rf /".to_owned(),
+                risk: Risk::Destructive,
+                to: None,
+                until: None,
+            })
+        };
+        for id in [1, 2, 3] {
+            model.arrived(confirm(id));
+        }
+        assert_eq!(model.answer(Answer::Allow).len(), 1);
+        assert!(
+            model.answer(Answer::Allow).is_empty(),
+            "a second click answers nothing that was not seen"
+        );
+        model.arrived(Envelope::daemon(Frame::Settled { id: 2 }));
+        assert!(model.command("questions").is_empty());
+        assert_eq!(model.confirm.as_ref().map(|confirm| confirm.id), Some(3));
+        model.later();
+        assert!(model.confirm.is_none());
+        assert!(model.command("questions").is_empty());
+        model.arrived(Envelope::daemon(Frame::Settled { id: 3 }));
+        assert!(model.confirm.is_none());
     }
 
     #[test]
@@ -931,12 +1024,7 @@ mod tests {
             }]
         );
         assert_eq!(model.current(), "abc");
-        assert_eq!(
-            model.submit("hello"),
-            vec![Request::Prompt {
-                text: "hello".to_owned()
-            }]
-        );
+        assert_eq!(model.submit("hello"), vec![Request::prompt("hello")]);
     }
 
     #[test]

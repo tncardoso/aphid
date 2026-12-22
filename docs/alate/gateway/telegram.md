@@ -53,8 +53,8 @@ time.
 | --- | --- |
 | A voice message | The words in it, for the agent. Refer to [Recordings](#recordings). |
 | Anything else | Words for the agent. |
-| `/new` | Start a new conversation. The one before it stays on disk. |
-| `/cancel` | Stop the run in flight. |
+| `/new` | Start a new conversation. The one before it completes its work and stays on disk. |
+| `/cancel` | Stop the run in flight. The messages that wait then run. |
 | `/start`, `/help` | Show these commands. |
 
 The agent's answer comes in one message for each turn, and not one for each
@@ -75,13 +75,44 @@ has written to it. That is what lets a scheduled job report into a chat at three
 in the morning. It also means `/sessions` holds a conversation for each allowed
 chat from the moment the alate is up.
 
+## Messages are not lost
+
+If you send messages while the agent works, they wait. When the run ends, the
+agent gets all of them as one prompt.
+
+The bot does not tell Telegram that it has a message until the alate has written
+the message to `alate.db`. If the alate stops before that, Telegram sends the
+message again. If the alate stops after that, the message runs at the next start,
+in the same conversation. A message that comes two times runs one time.
+
+The answers wait also. If Telegram cannot be reached, or the alate stops, the
+answer comes later and in the correct order. If a long answer stops in the
+middle, the bot continues from the part that did not go. After a restart it
+starts that answer again, so you can see a part two times. When Telegram asks
+the bot to wait, the bot waits.
+
+If you blocked the bot, or the chat does not exist, the alate gives up on the
+message and says so in a notice. For other causes it tries for seven days. Refer
+to [Messages that wait for
+delivery](../../alate.md#messages-that-wait-for-delivery).
+
+After a restart, a chat continues its old conversation only when that
+conversation has work left. If not, the chat starts a new one. Refer to
+[Work that is not lost](../../alate.md#work-that-is-not-lost).
+
 ## Messages from a scheduled job
 
 A job scheduled from a chat runs in a session of its own, and can say one thing
 back in that chat with `send_message`. It arrives as an ordinary message, with
 nothing added to it: what the job says is what you read, so the prompt of the
-job is what has to make it make sense. Refer to
+job is what has to make it make sense. If the chat cannot be reached, the
+message waits. Refer to
 [Cron](../../alate.md#answering-back).
+
+A follow-up is different. It runs in the conversation of the chat, and its
+answer arrives as the other answers do. If you sent `/new` before it runs, it
+runs in the old conversation and answers in the same chat. Refer to
+[Follow-ups](../../alate.md#follow-ups).
 
 ## Files from the agent
 
@@ -92,7 +123,8 @@ file from an allowed workspace read path. The default limit is 20 MiB. Set
 
 With `permissions: ask`, the chat shows the file path, name, size, hash and
 caption before it is sent. The confirmation is only for the chat that receives
-the file. A group chat on the allow list can receive a file as well.
+the file. If you do not answer in five minutes, the file is not sent, and there
+is no later question. A group chat on the allow list can receive a file as well.
 
 ## Recordings
 
@@ -171,19 +203,33 @@ round. And `/cancel` sent while a recording is being read does not stop it,
 because it is not yet a run — the words arrive, and the next `/cancel` stops
 what they start.
 
+If the alate stops before a recording is read, the bot reads it at the next
+start. If a recording cannot be read, the chat says so and the bot does not try
+again.
+
 [parakeet]: https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
 
 ## Permission from a chat
 
 A permission question comes to the chat with three buttons: **Allow**, **Allow
-always** and **Deny**. The question goes only to a chat with a run in flight. A
-question that belongs to a terminal or to a job is left for the terminal to
-answer.
+always** and **Deny**. It is a question from the conversation of that chat, or
+from a job that the chat scheduled. Questions from a terminal or from a different
+chat do not come here. A terminal that is attached also shows the questions of
+the chat, and the first answer decides.
 
-Note that a chat on the allow list is attached from the moment the alate starts,
-and stays attached until the daemon stops. So an alate with a bot **is
-attended**, and a tool that asks permission is asked in the chat instead of
-being refused. Refer to [Permissions](../../alate.md#permissions).
+The tool waits five minutes for you. After that, the chat gets the question one
+more time, with the time until which you can answer. This is 24 hours. The tool
+has not run, and you can continue to write to the agent. When you press
+**Allow**, the tool runs, and the agent continues with the result. Nothing runs
+without an answer.
+
+A question that you did not answer stays open when the alate stops, if it shows
+that time. The buttons of a question that is no longer open do nothing, and the
+chat says so.
+
+A long command comes in more than one message. The buttons are below the last
+one. Read all of the parts before you answer. Refer to
+[Permissions](../../alate.md#permissions).
 
 ## When Telegram does not answer
 

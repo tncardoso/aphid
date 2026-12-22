@@ -11,9 +11,18 @@
 //!   wakes here, so context builds up across the day.
 //! - [`Kind::Attached`] is made by a client and dies with it, and is named
 //!   after the channel that client said it was. Work that should outlive a
-//!   terminal does not belong here.
+//!   terminal does not belong here. A **durable** client is a bridge, and its
+//!   session lives as long as there is work left in it, connection or not.
 //! - [`Kind::Cron`] is made by a job and ends when its run ends. It starts
 //!   empty every time.
+//!
+//! A follow-up keeps its session open until it has run, and a question until it
+//! is answered. The session of a terminal still goes with its terminal, and its
+//! questions with it.
+//!
+//! What waits to run in a session is not here. It is in the
+//! [`store`](crate::store), and the daemon starts a run when the session can
+//! take one.
 //!
 //! What they share is everything that is *the alate* rather than a
 //! conversation: the memory, the crontab, the plugin host, the model and the
@@ -24,7 +33,7 @@
 //! conversation whether it is running or long finished on disk, and `/session
 //! <id>` needs no second namespace.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,15 +42,19 @@ use aphid_code::harness::{self, HarnessOptions};
 use aphid_code::plugins::permissions::{AllowAll, Confirmer, DenyAll, PermissionGate, Permissions};
 use aphid_code::session::{self, SessionComponent};
 use aphid_code::tools::Workspace;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
+use crate::approval::Approval;
 use crate::config::{Config, Permissions as Wanted};
-use crate::cron::{self, CronComponent};
-use crate::gateway::{GatewayComponent, Publisher};
+use crate::cron::{self, Caller, CronComponent};
+use crate::gateway::message::Route;
+use crate::gateway::reply::{self, ReplyComponent};
+use crate::gateway::{GatewayComponent, Inbox, Origin, Outbox, Outlet, Owner, Publisher};
 use crate::home::Home;
 use crate::memory::{self, MemoryComponent};
+use crate::store::{COLONY, Claimed, Reply, SessionId, Target};
 
 /// Why a session exists, and therefore when it ends.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,18 +62,23 @@ use crate::memory::{self, MemoryComponent};
 pub enum Kind {
     /// Made at start-up, never closed. Where the heartbeat wakes.
     Resident,
-    /// Made by a client, and ended when that connection closes.
+    /// Made by a client, and ended when that connection closes — or, for a
+    /// durable one, when nothing is left to do in it either.
     ///
     /// `channel` is what that client said it was — `telegram: 42` — and is
     /// absent for a terminal, which says nothing. It exists so a listing says
     /// **where** a conversation is being had: an alate with a bot on it has
     /// sessions that nobody at this keyboard opened.
+    ///
+    /// Which connection is not here: a durable session is given from one to
+    /// the next, and the kind is written down.
     Attached {
-        connection: u64,
         channel: Option<String>,
         attachments: bool,
+        durable: bool,
     },
-    /// Made by a job, and ended when its run ends.
+    /// Made by a job, or by a follow-up whose session is gone, and ended when
+    /// its run ends.
     ///
     /// `origin` is the conversation the job was scheduled in, and the only one
     /// this session can speak into: nobody is watching a job's own session.
@@ -100,6 +118,24 @@ impl Kind {
             _ => Some(crate::gateway::Origin::new(id, self.label())),
         }
     }
+
+    /// The name of the client that must get what the agent says here, even
+    /// when it is not attached at that moment.
+    ///
+    /// None for a terminal, which reads along or does not. None for a group of
+    /// a colony either, although its client is durable: the prose of a turn
+    /// never goes to a colony. Refer to [`crate::colony`].
+    #[must_use]
+    pub fn answers_to(&self) -> Option<&str> {
+        match self {
+            Kind::Attached {
+                channel: Some(channel),
+                durable: true,
+                ..
+            } if !channel.starts_with(COLONY) => Some(channel),
+            Kind::Attached { .. } | Kind::Resident | Kind::Cron { .. } => None,
+        }
+    }
 }
 
 /// What a session looks like from outside.
@@ -110,6 +146,7 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Info {
     pub id: String,
+    /// Cut when it is long, so this is nothing to find a session by.
     pub kind: String,
     /// When it started, as a local time somebody can read.
     pub started: String,
@@ -122,12 +159,49 @@ pub struct Session {
     pub id: String,
     pub kind: Kind,
     pub created: DateTime<Local>,
+    /// The connection it belongs to, for one made by a client.
+    pub owner: Owner,
+    /// Its client asked for a new conversation, and does not come back here.
+    pub released: bool,
+    /// Runs nothing before this. A session found after a restart waits for its
+    /// client a moment, so that somebody is there to hear the answer.
+    pub held: Option<DateTime<Utc>>,
     /// `Some` while idle. The run in flight takes it and hands it back.
     agent: Option<Agent>,
     handle: AgentHandle,
     /// Kept so its transcript can be flushed when the session closes.
     plugin: Arc<SessionComponent>,
-    queued: VecDeque<String>,
+}
+
+/// How a run begins.
+pub enum Step {
+    /// Say this, and go on until the model stops.
+    Prompt(String),
+    /// Go on from the transcript as it is.
+    Resume,
+    /// Make the calls that were approved, and say what came of them with
+    /// whatever else the run is for.
+    Approve(Approval),
+}
+
+/// A run that stopped.
+pub struct Ended {
+    pub session: String,
+    pub claimed: Claimed,
+    /// `None` when it panicked. The agent went with it, so its session can
+    /// never run anything again.
+    pub outcome: Option<RunOutcome>,
+}
+
+/// A label that fits in a column beside an id and a time.
+fn short(label: String) -> String {
+    const LONGEST: usize = 32;
+    if label.chars().count() <= LONGEST {
+        return label;
+    }
+    let mut cut: String = label.chars().take(LONGEST - 1).collect();
+    cut.push('…');
+    cut
 }
 
 impl Session {
@@ -135,7 +209,7 @@ impl Session {
     pub fn info(&self) -> Info {
         Info {
             id: self.id.clone(),
-            kind: self.kind.label(),
+            kind: short(self.kind.label()),
             started: self.created.format("%Y-%m-%d %H:%M").to_string(),
             running: self.agent.is_none(),
         }
@@ -179,27 +253,59 @@ impl Session {
         self.handle.cancel();
     }
 
-    /// Put a prompt in this session's queue.
-    pub fn enqueue(&mut self, text: String) {
-        self.queued.push_back(text);
+    /// Whether no run is in flight.
+    #[must_use]
+    pub fn idle(&self) -> bool {
+        self.agent.is_some()
     }
 
-    /// Whether this session could start a run right now.
+    /// Whether a run could start here at `now`.
     #[must_use]
-    pub fn ready(&self) -> bool {
-        self.agent.is_some() && !self.queued.is_empty()
+    pub fn ready(&self, now: DateTime<Utc>) -> bool {
+        self.idle() && self.held.is_none_or(|until| until <= now)
+    }
+
+    /// How far the run that began after the message `start` got.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`session::progress`] does.
+    pub fn progress(&self, start: Option<&str>) -> Result<session::Progress, String> {
+        session::progress(&self.plugin, start)
+    }
+
+    /// What the agent said after the message `start`, for whoever must get it.
+    /// Empty when nobody must, and while a run is in flight.
+    #[must_use]
+    pub fn replies(&self, start: Option<&str>) -> Vec<Reply> {
+        match &self.agent {
+            Some(agent) if self.kind.answers_to().is_some() => {
+                reply::since(&self.plugin, agent.transcript(), start)
+            }
+            Some(_) | None => Vec::new(),
+        }
+    }
+
+    /// Make the transcript one a run can go on from, while the session is idle.
+    ///
+    /// # Errors
+    ///
+    /// Fails while a run is in flight, and as [`session::repair`] does.
+    pub fn repair(&mut self, reason: &str) -> Result<usize, String> {
+        let agent = self.agent.as_mut().ok_or("a run is going")?;
+        session::repair(&self.plugin, agent, reason)
     }
 }
 
 /// Every session the daemon is holding, and every run in flight.
 pub struct Sessions {
     open: HashMap<String, Session>,
-    /// Runs in flight, each yielding its session's id, the agent it borrowed,
-    /// and what the run produced.
-    running: JoinSet<(String, Agent, RunOutcome)>,
-    /// Which session each running task belongs to. A task that panics gives
-    /// back its id and nothing else, so the mapping has to be kept out here.
-    tasks: HashMap<tokio::task::Id, String>,
+    /// Runs in flight, each yielding the agent it borrowed and what the run
+    /// produced.
+    running: JoinSet<(Agent, RunOutcome)>,
+    /// What each running task is doing. A task that panics gives back its id
+    /// and nothing else, so this has to be kept out here.
+    tasks: HashMap<tokio::task::Id, (String, Claimed)>,
     resident: Option<String>,
 }
 
@@ -254,11 +360,47 @@ impl Sessions {
     pub fn owned_by(&self, connection: u64) -> Vec<String> {
         self.open
             .values()
-            .filter(|session| {
-                matches!(&session.kind, Kind::Attached { connection: owner, .. } if *owner == connection)
-            })
+            .filter(|session| session.owner.get() == Some(connection))
             .map(|session| session.id.clone())
             .collect()
+    }
+
+    /// The session a durable client that calls itself `channel` left behind:
+    /// the newest, when there is more than one.
+    #[must_use]
+    pub fn adoptable(&self, channel: &str) -> Option<String> {
+        self.open
+            .values()
+            .filter(|session| {
+                matches!(&session.kind, Kind::Attached { durable: true, channel: Some(name), .. }
+                    if name == channel)
+                    && !session.released
+                    && session.owner.get().is_none()
+            })
+            .max_by_key(|session| session.created)
+            .map(|session| session.id.clone())
+    }
+
+    /// Whether a run for `target` is in flight, even one that was cancelled
+    /// and has not stopped yet.
+    ///
+    /// Asked of the run and not of the session: a follow-up can run in the
+    /// session that a job left open for it, and that is not the job.
+    #[must_use]
+    pub fn working(&self, target: &Target) -> bool {
+        self.tasks
+            .values()
+            .any(|(_, claimed)| claimed.events.iter().any(|event| event.target == *target))
+    }
+
+    /// When the next session stops waiting for its client.
+    #[must_use]
+    pub fn next_held(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.open
+            .values()
+            .filter_map(|session| session.held)
+            .filter(|until| *until > now)
+            .min()
     }
 
     /// Close a session, cancelling anything it had in flight.
@@ -271,50 +413,36 @@ impl Sessions {
         Some(session)
     }
 
-    /// Start a run for every session that has one waiting and an agent to run
-    /// it with.
+    /// Start a run in a session. Nothing happens when it is not idle.
     ///
-    /// This is what makes jobs concurrent: each ready session gets its own
-    /// task, and a long conversation in one holds up nothing in another.
-    ///
-    /// Returns the ids that started. The daemon does not announce them — the
-    /// run reports its own first turn — but a test can assert on them.
-    pub fn start_ready(&mut self) -> Vec<String> {
-        let ready: Vec<String> = self
-            .open
-            .values()
-            .filter(|session| session.ready())
-            .map(|session| session.id.clone())
-            .collect();
-
-        for id in &ready {
-            let Some(session) = self.open.get_mut(id) else {
-                continue;
+    /// This is what makes jobs concurrent: each run is a task of its own, and
+    /// a long conversation in one session holds up nothing in another.
+    pub fn start(&mut self, id: &str, claimed: Claimed, step: Step) {
+        let Some(session) = self.open.get_mut(id) else {
+            return;
+        };
+        let Some(agent) = session.agent.take() else {
+            return;
+        };
+        let plugin = Arc::clone(&session.plugin);
+        let events = claimed.clone();
+        let handle = self.running.spawn(async move {
+            let mut agent = agent;
+            let outcome = match step {
+                Step::Prompt(text) => agent.prompt(&text).await,
+                Step::Resume => agent.resume().await,
+                Step::Approve(approval) => approval.run(&mut agent, &plugin, &events).await,
             };
-            let (Some(agent), Some(prompt)) = (session.agent.take(), session.queued.pop_front())
-            else {
-                continue;
-            };
-            let spawned = id.clone();
-            let handle = self.running.spawn(async move {
-                let mut agent = agent;
-                let outcome = agent.prompt(&prompt).await;
-                (spawned, agent, outcome)
-            });
-            self.tasks.insert(handle.id(), id.clone());
-        }
-        ready
+            (agent, outcome)
+        });
+        self.tasks.insert(handle.id(), (id.to_owned(), claimed));
     }
 
     /// Wait for the next run to finish.
     ///
-    /// `None` for the outcome means the run panicked. Its session is closed
-    /// rather than left behind: the agent went with the task, so the session
-    /// could never run anything again. The transcript is on disk either way.
-    ///
     /// Pending for ever when nothing is running, which is what a `select!` arm
     /// wants: an empty [`JoinSet`] returning `None` at once would spin the loop.
-    pub async fn finished(&mut self) -> (String, Option<RunOutcome>) {
+    pub async fn finished(&mut self) -> Ended {
         loop {
             // With the id, because a panicked task carries nothing else that
             // says which session it was.
@@ -322,33 +450,37 @@ impl Sessions {
                 std::future::pending::<()>().await;
                 continue;
             };
-
-            return match joined {
-                Ok((task, (id, agent, outcome))) => {
-                    self.tasks.remove(&task);
-                    // Give the agent back, unless the session went while it ran.
-                    if let Some(session) = self.open.get_mut(&id) {
-                        session.agent = Some(agent);
-                    }
-                    (id, Some(outcome))
+            let (task, returned) = match joined {
+                Ok((task, returned)) => (task, Some(returned)),
+                Err(error) => (error.id(), None),
+            };
+            let Some((session, claimed)) = self.tasks.remove(&task) else {
+                continue;
+            };
+            let outcome = returned.map(|(agent, outcome)| {
+                // Give the agent back, unless the session went while it ran.
+                if let Some(session) = self.open.get_mut(&session) {
+                    session.agent = Some(agent);
                 }
-                Err(error) => {
-                    let Some(id) = self.tasks.remove(&error.id()) else {
-                        continue;
-                    };
-                    self.open.remove(&id);
-                    (id, None)
-                }
+                outcome
+            });
+            return Ended {
+                session,
+                claimed,
+                outcome,
             };
         }
     }
 
     /// Stop everything, on the way out.
+    ///
+    /// Aborted first: a tool that hears it was cancelled writes that down, and
+    /// the next process would read it as something the user did.
     pub fn shutdown(&mut self) {
+        self.running.abort_all();
         for session in self.open.values() {
             session.cancel();
         }
-        self.running.abort_all();
     }
 }
 
@@ -377,6 +509,10 @@ pub struct Blueprint {
     /// they already sandbox `home`.
     pub sessions_dir: PathBuf,
     pub publisher: Publisher,
+    /// Where a session puts what somebody must get.
+    pub outbox: Outbox,
+    /// Where a session puts what it wants to come back to.
+    pub inbox: Inbox,
     pub memory: memory::Shared,
     pub crontab: cron::Shared,
     /// One composition for the whole alate, not one per session.
@@ -415,13 +551,13 @@ impl Blueprint {
         Arc::new(Permissions::new(confirmer))
     }
 
-    /// Open a session of this kind.
+    /// Open a session of this kind, for the connection that owns it.
     ///
     /// # Errors
     ///
     /// Fails when the session file cannot be opened.
-    pub fn open(&self, kind: Kind) -> Result<Session, String> {
-        self.open_at(kind, None)
+    pub fn open(&self, kind: Kind, owner: Option<u64>) -> Result<Session, String> {
+        self.open_at(kind, owner, None)
     }
 
     /// Open a session of this kind that continues a stored one, at the message
@@ -438,8 +574,10 @@ impl Blueprint {
     pub fn open_at(
         &self,
         kind: Kind,
+        owner: Option<u64>,
         resume: Option<(&session::Resume, &str)>,
     ) -> Result<Session, String> {
+        let owner = Owner::new(owner);
         let mut options = HarnessOptions::new(self.workspace.clone(), self.model.clone());
         options.system = Some(crate::prompts::SYSTEM.to_owned());
         options.cwd = self.workspace.root().to_path_buf();
@@ -494,6 +632,14 @@ impl Blueprint {
         if let Some(section) = cron::lock(&self.crontab).prompt_section() {
             appended.push_str(&section);
         }
+        let waiting = self
+            .inbox
+            .store()
+            .follow_ups()
+            .map_err(|error| error.to_string())?;
+        if let Some(section) = cron::follow_up_section(&waiting) {
+            appended.push_str(&section);
+        }
         #[cfg(feature = "colony")]
         if let Some(section) = self
             .colony
@@ -515,12 +661,11 @@ impl Blueprint {
             serde_json::Value::Null,
         )?;
         if let Kind::Attached {
-            connection,
             ref channel,
             attachments: true,
+            ..
         } = kind
             && self.config.gateway.attachment_limit > 0
-            && let Some(sender) = self.publisher.attachment_sender(connection)
         {
             options.composition.mount(
                 Arc::new(crate::gateway::attachment::AttachmentComponent::new(
@@ -529,7 +674,7 @@ impl Blueprint {
                     channel
                         .clone()
                         .unwrap_or_else(|| "attached gateway".to_owned()),
-                    sender,
+                    Outlet::new(self.publisher.clone(), owner.clone()),
                     self.permissions.clone(),
                     self.config.gateway.attachment_limit,
                     &options.composition,
@@ -538,19 +683,17 @@ impl Blueprint {
             )?;
         }
         // The `cron` tool this conversation offers, carrying its own address, so
-        // a job scheduled here knows where to answer. It shadows the daemon's
-        // global one for this agent alone.
-        if let Some(origin) = kind.origin(&id) {
-            options.composition.mount(
-                Arc::new(CronComponent::new(
-                    self.crontab.clone(),
-                    Some(origin),
-                    Some(id.clone()),
-                    &options.composition,
-                )),
-                serde_json::Value::Null,
-            )?;
-        }
+        // a job scheduled here knows where to answer, and a follow-up where to
+        // come back to.
+        options.composition.mount(
+            Arc::new(CronComponent::new(
+                self.crontab.clone(),
+                self.inbox.clone(),
+                Caller::new(SessionId::new(&id), &kind),
+                &options.composition,
+            )),
+            serde_json::Value::Null,
+        )?;
         // A job speaks in the conversation that scheduled it, and only there.
         // Nobody is watching a job's own session, so without this its findings
         // reach the transcript and no person.
@@ -564,7 +707,7 @@ impl Blueprint {
                     id.clone(),
                     kind.label(),
                     origin.clone(),
-                    self.publisher.clone(),
+                    self.route(origin, &id, &plugin),
                     &options.composition,
                 )),
                 serde_json::Value::Null,
@@ -594,6 +737,17 @@ impl Blueprint {
         options
             .composition
             .mount(plugin.clone(), serde_json::Value::Null)?;
+        if kind.answers_to().is_some() {
+            options.composition.mount(
+                Arc::new(ReplyComponent::new(
+                    SessionId::new(&id),
+                    plugin.clone(),
+                    self.outbox.clone(),
+                    &options.composition,
+                )),
+                serde_json::Value::Null,
+            )?;
+        }
 
         let mut harness = harness::build(options);
         if let Some(restored) = &resumed {
@@ -603,11 +757,39 @@ impl Blueprint {
             id,
             kind,
             created: Local::now(),
+            owner,
+            released: false,
+            held: None,
             handle: harness.agent.handle(),
             agent: Some(harness.agent),
             plugin,
-            queued: VecDeque::new(),
         })
+    }
+}
+
+impl Blueprint {
+    /// How a job reaches the conversation that scheduled it.
+    fn route(&self, origin: &Origin, id: &str, plugin: &Arc<SessionComponent>) -> Route {
+        #[cfg(feature = "colony")]
+        if let Some(colony) = &self.colony
+            && let Some(group) = origin.label.strip_prefix(COLONY)
+        {
+            return Route::Colony {
+                colony: colony.clone(),
+                group: group.to_owned(),
+            };
+        }
+        match origin.channel() {
+            // An alate that left the colony has nobody to bring it there.
+            Some(channel) if channel.starts_with(COLONY) => Route::Now(self.publisher.clone()),
+            Some(channel) => Route::Kept {
+                outbox: self.outbox.clone(),
+                channel: channel.to_owned(),
+                session: SessionId::new(id),
+                transcript: plugin.clone(),
+            },
+            None => Route::Now(self.publisher.clone()),
+        }
     }
 }
 

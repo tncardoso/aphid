@@ -26,6 +26,9 @@ use aphid_nostr::{GroupId, chat};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::gateway::message::told;
+use crate::store::{COLONY, MessageKey, Store};
+
 /// How long a tool waits for the colony before it gives up and says so.
 const ANSWER: Duration = Duration::from_secs(15);
 
@@ -37,12 +40,13 @@ const READ_MOST: usize = 200;
 /// What the bridge is asked to do.
 #[derive(Debug)]
 pub enum Outbound {
-    /// Say something in a group.
+    /// Say something in a group. Answered when it is signed and kept, with the
+    /// key that tells what becomes of it.
     Say {
         group: GroupId,
         text: String,
         mentions: Vec<PublicKey>,
-        done: oneshot::Sender<Result<(), String>>,
+        done: oneshot::Sender<Result<MessageKey, String>>,
     },
     /// A short-lived `REQ`: open it, collect until `EOSE`, close it.
     Read {
@@ -88,6 +92,56 @@ impl Directory {
         Some(id)
     }
 
+    /// The group a job was scheduled in, from the name of that conversation.
+    ///
+    /// Stricter than [`group`](Self::group), which a model can correct when it
+    /// typed the wrong name. A job cannot, so a name that can mean two groups
+    /// means none.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the sentence to show the model.
+    pub fn origin(&self, named: &str, me: &PublicKey) -> Result<GroupId, String> {
+        /// An older aphid cut the name of a conversation at 32 characters, and
+        /// the jobs it wrote still carry what was left.
+        const CUT: usize = 32 - COLONY.len();
+
+        if let Some(who) = named.strip_prefix('@') {
+            let mut known = self.groups.iter().filter(|(id, inside)| {
+                **inside
+                    && id.direct_members().is_some_and(|(one, two)| {
+                        self.name_of(if one == *me { &two } else { &one }) == who
+                    })
+            });
+            return match (known.next(), known.next()) {
+                (Some((id, _)), None) => Ok(id.clone()),
+                (Some(_), Some(_)) => Err(format!(
+                    "more than one person in this colony is called {who}, so nothing was said"
+                )),
+                (None, _) => Err(format!(
+                    "nobody this agent talks with in the colony is called {who} now, so nothing \
+                     was said"
+                )),
+            };
+        }
+
+        let name = named.trim_start_matches('#');
+        let id = GroupId::parse(name).map_err(|error| error.to_string())?;
+        if named.chars().count() == CUT
+            && (!self.groups.contains_key(&id)
+                || self
+                    .groups
+                    .keys()
+                    .any(|other| *other != id && other.as_str().starts_with(name)))
+        {
+            return Err(format!(
+                "{named} can be the beginning of a longer name, so nothing was said. To answer \
+                 there, schedule the job again from that group"
+            ));
+        }
+        Ok(id)
+    }
+
     /// Turn a name, or a key in hex, into a key.
     #[must_use]
     pub fn whois(&self, who: &str) -> Option<PublicKey> {
@@ -114,6 +168,8 @@ pub type Shared = Arc<Colony>;
 /// What a session can reach of the colony.
 #[derive(Debug)]
 pub struct Colony {
+    /// Where the bridge keeps what these tools say.
+    store: Arc<Store>,
     outbound: mpsc::UnboundedSender<Outbound>,
     directory: RwLock<Directory>,
     me: PublicKey,
@@ -121,8 +177,13 @@ pub struct Colony {
 
 impl Colony {
     #[must_use]
-    pub fn new(outbound: mpsc::UnboundedSender<Outbound>, me: PublicKey) -> Self {
+    pub fn new(
+        outbound: mpsc::UnboundedSender<Outbound>,
+        me: PublicKey,
+        store: Arc<Store>,
+    ) -> Self {
         Self {
+            store,
             outbound,
             directory: RwLock::new(Directory::default()),
             me,
@@ -265,54 +326,73 @@ pub fn send_tool(colony: Shared) -> impl ToolHandler {
         schema,
         move |params: SendParams, _cx| {
             let colony = colony.clone();
-            async move {
-                let (group, mentions) = {
-                    let directory = colony.directory();
-                    let Some(group) = directory.group(&params.to, &colony.me()) else {
-                        return ToolOutcome::error(format!(
-                            "{:?} is not a channel or a person here",
-                            params.to
-                        ));
-                    };
-
-                    let mut mentions = Vec::new();
-                    for who in &params.mention {
-                        match directory.whois(who) {
-                            Some(key) => mentions.push(key),
-                            None => {
-                                return ToolOutcome::error(format!(
-                                    "nobody in this colony is called {who}"
-                                ));
-                            }
-                        }
-                    }
-                    // Saying something to one person is a mention of them,
-                    // whether or not the model thought to say so.
-                    if let Some((one, two)) = group.direct_members() {
-                        let other = if one == colony.me() { two } else { one };
-                        if !mentions.contains(&other) {
-                            mentions.push(other);
-                        }
-                    }
-                    (group, mentions)
-                };
-
-                let text = params.text.clone();
-                match colony
-                    .ask(|done| Outbound::Say {
-                        group: group.clone(),
-                        text,
-                        mentions,
-                        done,
-                    })
-                    .await
-                {
-                    Ok(()) => ToolOutcome::text(format!("said in {group}")),
-                    Err(why) => ToolOutcome::error(why),
-                }
-            }
+            async move { say(&colony, &params.to, &params.text, &params.mention).await }
         },
     )
+}
+
+/// Say something where the model asked for, and to whom.
+async fn say(colony: &Colony, to: &str, text: &str, mention: &[String]) -> ToolOutcome {
+    let (group, mentions) = {
+        let directory = colony.directory();
+        let Some(group) = directory.group(to, &colony.me()) else {
+            return ToolOutcome::error(format!("{to:?} is not a channel or a person here"));
+        };
+
+        let mut mentions = Vec::new();
+        for who in mention {
+            match directory.whois(who) {
+                Some(key) => mentions.push(key),
+                None => {
+                    return ToolOutcome::error(format!("nobody in this colony is called {who}"));
+                }
+            }
+        }
+        (group, mentions)
+    };
+    send(colony, &group, text, mentions).await
+}
+
+/// Say something in the group that a job was scheduled in.
+pub(crate) async fn answer(colony: &Colony, named: &str, text: &str) -> ToolOutcome {
+    let group = colony.directory().origin(named, &colony.me());
+    match group {
+        Ok(group) => send(colony, &group, text, Vec::new()).await,
+        Err(why) => ToolOutcome::error(why),
+    }
+}
+
+/// Say something in a group, and tell the model how that went.
+///
+/// Said when the relay has it. Kept when nothing was heard in a short time,
+/// and then the bridge goes on with it.
+async fn send(
+    colony: &Colony,
+    group: &GroupId,
+    text: &str,
+    mut mentions: Vec<PublicKey>,
+) -> ToolOutcome {
+    // Saying something to one person is a mention of them, whether or not the
+    // model thought to say so.
+    if let Some((one, two)) = group.direct_members() {
+        let other = if one == colony.me() { two } else { one };
+        if !mentions.contains(&other) {
+            mentions.push(other);
+        }
+    }
+
+    let kept = colony
+        .ask(|done| Outbound::Say {
+            group: group.clone(),
+            text: text.to_owned(),
+            mentions,
+            done,
+        })
+        .await;
+    match kept {
+        Ok(key) => told(&colony.store, &key, &group.to_string()).await,
+        Err(why) => ToolOutcome::error(why),
+    }
 }
 
 #[derive(Debug, Deserialize)]

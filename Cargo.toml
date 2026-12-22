@@ -113,8 +113,8 @@ fff-search = "0.10"
 ratatui = "0.30"
 ratatui-textarea = "0.9"
 # `bundled` builds SQLite from source rather than hunting for a system one on
-# every new machine. It is behind the colony's `relay` feature, so a plain
-# `cargo build` of aphid never pays for it.
+# every new machine. Every build of aphid pays for it once: an alate keeps its
+# events and runs in SQLite, and the colony's `relay` feature keeps a hub there.
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 rhai = { version = "1.25", features = ["sync"] }

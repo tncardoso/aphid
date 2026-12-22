@@ -2,8 +2,13 @@
 
 mod common;
 
-use aphid_alate::cron::{Crontab, MAX_ENTRIES, parse};
-use aphid_alate::gateway::Origin;
+use std::sync::{Arc, Mutex};
+
+use aphid_agent::{ToolCall, ToolCx, ToolHandler, ToolOutcome};
+use aphid_alate::cron::{Caller, Crontab, MAX_ENTRIES, cron_tool, moment, parse};
+use aphid_alate::gateway::{Origin, Server};
+use aphid_alate::sessions::Kind;
+use aphid_alate::store::{SessionId, Store};
 use chrono::{Local, TimeZone};
 use common::Temp;
 
@@ -483,4 +488,208 @@ fn the_prompt_section_says_where_a_job_answers() {
         section.contains("answers in telegram: 42"),
         "the section says where it answers: {section}"
     );
+}
+
+// --- once, and not again and again ----------------------------------------
+
+#[test]
+fn a_moment_is_a_local_time_or_a_wait() {
+    let now = at(2026, 12, 22, 14, 30);
+    for (said, wanted) in [
+        ("+2h", at(2026, 12, 22, 16, 30)),
+        ("+90m", at(2026, 12, 22, 16, 0)),
+        ("+3d", at(2026, 12, 25, 14, 30)),
+        ("2026-12-24 09:00", at(2026, 12, 24, 9, 0)),
+        ("2026-12-24T09:00", at(2026, 12, 24, 9, 0)),
+        ("2026-12-24 09:00:00", at(2026, 12, 24, 9, 0)),
+        ("2027-12-22 14:30", at(2027, 12, 22, 14, 30)),
+    ] {
+        assert_eq!(moment(said, now), Ok(wanted), "{said}");
+    }
+}
+
+#[test]
+fn a_moment_that_cannot_be_meant_is_refused_with_the_reason() {
+    let now = at(2026, 12, 22, 14, 30);
+    for (said, why) in [
+        (
+            "2026-12-22 14:30",
+            "not ahead of now, which is 2026-12-22 14:30",
+        ),
+        ("2025-12-24 09:00", "not ahead of now"),
+        ("+0m", "not ahead of now"),
+        ("2027-12-22 14:31", "more than a year ahead"),
+        ("+400d", "more than a year ahead"),
+        ("+99999999999999d", "more than a year ahead"),
+        ("+2 fortnights", "is not a wait"),
+        ("+", "not ahead of now"),
+        ("tomorrow", "is not a time"),
+        ("2h", "is not a time"),
+        ("0 9 * * *", "is not a time"),
+        ("2026-12-24", "is not a time"),
+        ("2026-02-30 09:00", "is not a time"),
+    ] {
+        let said = moment(said, now).expect_err(said);
+        assert!(said.contains(why), "{said}");
+    }
+}
+
+/// The `cron` tool of a chat, on a home of its own.
+struct Scheduling {
+    _temp: Temp,
+    _server: Server,
+    crontab: Arc<Mutex<Crontab>>,
+    store: Arc<Store>,
+    tool: Box<dyn ToolHandler>,
+}
+
+impl Scheduling {
+    fn new() -> Self {
+        let temp = Temp::new("cron");
+        let (server, _events) = Server::bind(&temp.path("gateway.sock"), None).expect("bind");
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let session = SessionId::new("s-1");
+        let kind = Kind::Attached {
+            channel: Some("telegram: 42".to_owned()),
+            attachments: false,
+            durable: true,
+        };
+        store.open_session(&session, &kind).expect("open");
+        let crontab = Arc::new(Mutex::new(Crontab::open(&temp.path("cron.json")).0));
+        let tool = cron_tool(
+            crontab.clone(),
+            server.inbox(store.clone()),
+            Caller::new(session, &kind),
+        );
+        Self {
+            _temp: temp,
+            _server: server,
+            crontab,
+            store,
+            tool: Box::new(tool),
+        }
+    }
+
+    async fn call(&self, arguments: &str) -> ToolOutcome {
+        let call = ToolCall {
+            id: "c1",
+            name: "cron",
+            arguments,
+        };
+        self.tool.execute(call, &ToolCx::default()).await
+    }
+
+    async fn says(&self, arguments: &str, wanted: &str) {
+        let outcome = self.call(arguments).await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(format!("{outcome:?}").contains(wanted), "{outcome:?}");
+    }
+
+    async fn refuses(&self, arguments: &str, why: &str) {
+        let outcome = self.call(arguments).await;
+        assert!(outcome.is_error, "{outcome:?}");
+        assert!(format!("{outcome:?}").contains(why), "{outcome:?}");
+    }
+
+    /// How many jobs and how many follow-ups there are.
+    fn held(&self) -> (usize, usize) {
+        (
+            self.crontab.lock().expect("lock").entries().len(),
+            self.store.follow_ups().expect("read").len(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn the_tool_takes_one_kind_of_time() {
+    let cron = Scheduling::new();
+    cron.refuses(
+        r#"{"name":"check","schedule":"0 9 * * *","at":"+2h","prompt":"Look."}"#,
+        "and not both",
+    )
+    .await;
+    cron.refuses(
+        r#"{"name":"check","prompt":"Look."}"#,
+        "needs a `schedule` or an `at`",
+    )
+    .await;
+    cron.refuses(r#"{"at":"+2h","prompt":"Look."}"#, "needs a name")
+        .await;
+    cron.refuses(r#"{"name":"check","at":"+2h"}"#, "needs a prompt")
+        .await;
+    cron.refuses(r#"{"name":"a b","at":"+2h","prompt":"Look."}"#, "a b")
+        .await;
+    cron.refuses(
+        r#"{"name":"check","at":"yesterday","prompt":"Look."}"#,
+        "is not a time",
+    )
+    .await;
+    assert_eq!(cron.held(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_name_is_a_job_or_a_follow_up() {
+    let cron = Scheduling::new();
+    cron.says(
+        r#"{"name":"check","at":"+2h","prompt":"Look."}"#,
+        "check runs once, in this session, at 20",
+    )
+    .await;
+    cron.refuses(
+        r#"{"name":"check","schedule":"0 9 * * *","prompt":"Look."}"#,
+        "the name of a follow-up already",
+    )
+    .await;
+    // Its own kind takes its place, as a job does.
+    cron.says(
+        r#"{"name":"check","at":"+3h","prompt":"Look."}"#,
+        "in place of the one that was due at 20",
+    )
+    .await;
+    cron.says(
+        r#"{"name":"nightly","schedule":"0 3 * * *","prompt":"Tidy."}"#,
+        "It runs next at",
+    )
+    .await;
+    cron.refuses(
+        r#"{"name":"nightly","at":"+2h","prompt":"Look."}"#,
+        "the name of a job already",
+    )
+    .await;
+    assert_eq!(cron.held(), (1, 1));
+}
+
+#[tokio::test]
+async fn the_tool_lists_and_removes_both_kinds() {
+    let cron = Scheduling::new();
+    cron.says("{}", "nothing is scheduled").await;
+    cron.call(r#"{"name":"check","at":"+2h","prompt":"Look."}"#)
+        .await;
+    cron.call(r#"{"name":"nightly","schedule":"0 3 * * *","prompt":"Tidy."}"#)
+        .await;
+    cron.says("{}", "check — once at 20").await;
+    cron.says("{}", "nightly — 0 3 * * *").await;
+
+    cron.says(r#"{"name":"check","schedule":"off"}"#, "will not run again")
+        .await;
+    cron.says(r#"{"name":"nightly","at":"off"}"#, "will not run again")
+        .await;
+    assert_eq!(cron.held(), (0, 0));
+    cron.refuses(
+        r#"{"name":"check","schedule":"off"}"#,
+        "no follow-up called check",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn there_is_a_limit_on_how_many_follow_ups_can_wait() {
+    let cron = Scheduling::new();
+    let make = |name: &str| format!(r#"{{"name":"{name}","at":"+2h","prompt":"Look."}}"#);
+    for index in 0..MAX_ENTRIES {
+        assert!(!cron.call(&make(&format!("check-{index}"))).await.is_error);
+    }
+    cron.refuses(&make("one-more"), "cannot hold more than")
+        .await;
+    cron.says(&make("check-0"), "in place of").await;
 }

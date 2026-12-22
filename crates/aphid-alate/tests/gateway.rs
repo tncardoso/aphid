@@ -2,15 +2,20 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use aphid_agent::Blocked;
 use aphid_alate::gateway::origin::{self, Directory};
-use aphid_alate::gateway::wire::{Answer, Envelope, Frame, Request, Risk};
-use aphid_alate::gateway::{Client, Event, Origin, Server, is_listening};
-use aphid_alate::sessions::Info;
-use aphid_code::plugins::permissions::{Decision, Risk as PermissionRisk};
+use aphid_alate::gateway::wire::{Answer, Envelope, Frame, Heard, Question, Request, Risk};
+use aphid_alate::gateway::{Client, Event, Origin, Patience, Server, is_listening};
+use aphid_alate::sessions::{Info, Kind};
+use aphid_alate::store::{QuestionId, QuestionState, SessionId, Store};
+use aphid_code::plugins::permissions::{Call, Confirmer, Decision, Risk as PermissionRisk};
 use aphid_core::{StopReason, Usage};
+use chrono::{SubsecRound, Utc};
 use common::Temp;
+use tokio::task::JoinHandle;
 
 /// Wait for an envelope, rather than for a fixed time.
 ///
@@ -119,6 +124,21 @@ fn every_frame_round_trips() {
             tool: "bash".to_owned(),
             summary: "rm -rf /".to_owned(),
             risk: Risk::Destructive,
+            to: Some("telegram: 42".to_owned()),
+            until: Some(Utc::now().trunc_subsecs(3)),
+        },
+        Frame::Settled { id: 3 },
+        Frame::Deliver {
+            key: "question:3".to_owned(),
+            from: None,
+            text: "bash waits".to_owned(),
+            question: Some(Question {
+                id: 3,
+                tool: "bash".to_owned(),
+                summary: "rm -rf /".to_owned(),
+                risk: Risk::Destructive,
+                until: Utc::now().trunc_subsecs(3),
+            }),
         },
     ];
 
@@ -144,13 +164,17 @@ fn every_request_round_trips() {
         Request::Attach {
             channel: None,
             attachments: false,
+            durable: false,
         },
         Request::Attach {
             channel: Some("telegram: 42".to_owned()),
             attachments: false,
+            durable: false,
         },
         Request::Prompt {
             text: "hello".to_owned(),
+            key: None,
+            gather: false,
         },
         Request::Cancel,
         Request::Answer {
@@ -159,6 +183,28 @@ fn every_request_round_trips() {
         },
         Request::Watch {
             id: "s-1".to_owned(),
+        },
+        Request::Attach {
+            channel: Some("telegram: 42".to_owned()),
+            attachments: true,
+            durable: true,
+        },
+        Request::Prompt {
+            text: "hello".to_owned(),
+            key: Some("telegram:7".to_owned()),
+            gather: true,
+        },
+        Request::Recording {
+            key: "telegram:8".to_owned(),
+            file: "a-file".to_owned(),
+        },
+        Request::RecordingResult {
+            key: "telegram:8".to_owned(),
+            heard: Heard::Text("hello".to_owned()),
+        },
+        Request::RecordingResult {
+            key: "telegram:8".to_owned(),
+            heard: Heard::Error("no words in it".to_owned()),
         },
         Request::Sessions,
         Request::New,
@@ -172,6 +218,14 @@ fn every_request_round_trips() {
 }
 
 #[test]
+fn a_prompt_with_no_key_is_what_it_always_was() {
+    let line = r#"{"kind":"prompt","text":"hello"}"#;
+    let prompt = Request::prompt("hello");
+    assert_eq!(serde_json::from_str::<Request>(line).expect("read"), prompt);
+    assert_eq!(serde_json::to_string(&prompt).expect("write"), line);
+}
+
+#[test]
 fn an_attach_with_nothing_to_say_is_still_an_attach() {
     // What a client written by hand sends, and what every version before the
     // channel sent. It has to keep working, or the protocol is not one.
@@ -179,14 +233,16 @@ fn an_attach_with_nothing_to_say_is_still_an_attach() {
         serde_json::from_str::<Request>(r#"{"kind":"attach"}"#).expect("read"),
         Request::Attach {
             channel: None,
-            attachments: false
+            attachments: false,
+            durable: false
         }
     );
     // And nothing is added to it on the way out.
     assert_eq!(
         serde_json::to_string(&Request::Attach {
             channel: None,
-            attachments: false
+            attachments: false,
+            durable: false
         })
         .expect("write"),
         r#"{"kind":"attach"}"#
@@ -242,6 +298,8 @@ async fn a_terminal_is_announced_and_can_ask() {
     client
         .send(&Request::Prompt {
             text: "hello".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -253,7 +311,9 @@ async fn a_terminal_is_announced_and_can_ask() {
             connection,
             session: Some("s-1".to_owned()),
             request: Request::Prompt {
-                text: "hello".to_owned()
+                text: "hello".to_owned(),
+                key: None,
+                gather: false
             },
         }
     );
@@ -280,7 +340,7 @@ async fn an_attachment_goes_only_to_the_gateway_that_declared_support() {
     let temp = Temp::new("gateway-attachment");
     let socket = temp.path("gateway.sock");
     let (server, mut events) = Server::bind(&socket, None).expect("bind");
-    let mut client = Client::connect_as_with_attachments(&socket, Some("telegram: 42"), true)
+    let mut client = Client::connect_durable(&socket, "telegram: 42", true)
         .await
         .expect("connect");
     let Event::Opened { connection } = event(&mut events).await else {
@@ -413,58 +473,208 @@ async fn a_reply_reaches_one_terminal_and_not_the_others() {
     assert!(matches!(seen[0], Frame::Notice { .. }), "{seen:?}");
 }
 
+/// A store with one session in it, and what asks for the tools of that session.
+fn asker(server: &Server, kind: &Kind, patience: Patience) -> (Arc<Store>, Arc<dyn Confirmer>) {
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    store
+        .open_session(&SessionId::new("s-1"), kind)
+        .expect("open");
+    let confirmer = server.confirmer(store.clone(), patience);
+    (store, confirmer)
+}
+
+/// Ask on a thread of its own, because asking blocks.
+fn asks(confirmer: &Arc<dyn Confirmer>, command: &str) -> JoinHandle<Result<Decision, Blocked>> {
+    let confirmer = confirmer.clone();
+    let command = command.to_owned();
+    tokio::task::spawn_blocking(move || {
+        confirmer.consider(&Call {
+            scope: Some("s-1"),
+            id: "c1",
+            tool: "bash",
+            arguments: &serde_json::json!({ "command": command }).to_string(),
+            summary: &command,
+            risk: PermissionRisk::Destructive,
+        })
+    })
+}
+
+async fn said(asking: JoinHandle<Result<Decision, Blocked>>) -> Result<Decision, Blocked> {
+    tokio::time::timeout(Duration::from_secs(10), asking)
+        .await
+        .expect("the tool is answered within ten seconds")
+        .expect("join")
+}
+
+/// The next question a client is shown, as its id.
+async fn question(client: &mut Client) -> u64 {
+    loop {
+        if let Frame::Confirm { id, .. } = next(client).await.frame {
+            return id;
+        }
+    }
+}
+
+async fn notice(client: &mut Client) -> String {
+    loop {
+        if let Frame::Notice { text } = next(client).await.frame {
+            return text;
+        }
+    }
+}
+
+async fn attach(
+    socket: &std::path::Path,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    channel: Option<&str>,
+    durable: bool,
+) -> Client {
+    let client = match channel {
+        Some(channel) if durable => Client::connect_durable(socket, channel, false).await,
+        channel => Client::connect_as(socket, channel).await,
+    };
+    while !matches!(event(events).await, Event::Opened { .. }) {}
+    client.expect("connect")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tool_waits_for_the_terminal_that_answers_it() {
     let temp = Temp::new("gateway");
     let socket = temp.path("gateway.sock");
     let (server, mut events) = Server::bind(&socket, None).expect("bind");
-    let confirmer = server.confirmer();
+    let (store, confirmer) = asker(&server, &Kind::Resident, Patience::default());
 
-    let mut client = Client::connect(&socket).await.expect("connect");
-    let Event::Opened { .. } = event(&mut events).await else {
-        panic!("expected an opened event");
-    };
-
-    let asking = tokio::task::spawn_blocking(move || {
-        confirmer.confirm("bash", "rm -rf /", PermissionRisk::Destructive)
-    });
+    let mut client = attach(&socket, &mut events, None, false).await;
+    let mut other = attach(&socket, &mut events, None, false).await;
+    let asking = asks(&confirmer, "rm -rf /");
 
     // The question is the daemon's, not a conversation's: it reaches a terminal
     // that is watching nothing in particular.
     let envelope = next(&mut client).await;
     assert_eq!(envelope.session, None);
-    let Frame::Confirm { id, tool, risk, .. } = envelope.frame else {
+    let Frame::Confirm {
+        id,
+        tool,
+        risk,
+        until,
+        ..
+    } = envelope.frame
+    else {
         panic!("expected a confirmation");
     };
     assert_eq!(tool, "bash");
     assert_eq!(risk, Risk::Destructive);
+    assert_eq!(until, None, "the tool still waits");
 
-    client
-        .send(&Request::Answer {
-            id,
-            decision: Answer::Deny,
-        })
-        .await
-        .expect("send");
+    let answer = |decision| Request::Answer { id, decision };
+    client.send(&answer(Answer::Deny)).await.expect("send");
+    assert_eq!(said(asking).await, Ok(Decision::Deny));
 
-    assert_eq!(asking.await.expect("join"), Decision::Deny);
+    // The other terminal stops showing it, and is too late with its answer.
+    assert_eq!(question(&mut other).await, id);
+    assert_eq!(next(&mut other).await.frame, Frame::Settled { id });
+    other.send(&answer(Answer::Allow)).await.expect("send");
+    assert!(notice(&mut other).await.contains("answered already"));
+    let kept = store.question(QuestionId::new(id)).expect("read");
+    assert_eq!(kept.expect("it").state, QuestionState::Denied);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nobody_attached_is_nobody_to_ask() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_attached_is_nobody_to_wait_for() {
     // An unattended alate that allowed instead would be one that talks itself
     // into anything overnight.
     let temp = Temp::new("gateway");
     let socket = temp.path("gateway.sock");
-    let (server, _events) = Server::bind(&socket, None).expect("bind");
-    let confirmer = server.confirmer();
+    let (server, mut events) = Server::bind(&socket, None).expect("bind");
+    // The usual five minutes, which nobody here waits.
+    let (store, confirmer) = asker(&server, &Kind::Resident, Patience::default());
 
-    let decision = tokio::task::spawn_blocking(move || {
-        confirmer.confirm("bash", "rm -rf /", PermissionRisk::Destructive)
-    })
-    .await
-    .expect("join");
-    assert_eq!(decision, Decision::Deny);
+    let blocked = said(asks(&confirmer, "rm -rf /")).await.expect_err("held");
+    assert!(blocked.reason.contains("did not run"), "{}", blocked.reason);
+    assert!(blocked.terminate, "and the run ends");
+    let open = store.open_questions().expect("read");
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].state, QuestionState::Deferred);
+
+    // Neither is a colony, nor a chat that is not asked.
+    let mut colony = attach(&socket, &mut events, Some("colony: #general"), true).await;
+    let _chat = attach(&socket, &mut events, Some("telegram: 42"), true).await;
+    said(asks(&confirmer, "rm -rf /tmp"))
+        .await
+        .expect_err("held");
+
+    // And a yes from a colony is no answer.
+    let id = open[0].id;
+    let allow = Request::Answer {
+        id: id.get(),
+        decision: Answer::Allow,
+    };
+    colony.send(&allow).await.expect("send");
+    colony.send(&Request::Cancel).await.expect("send");
+    while !matches!(
+        event(&mut events).await,
+        Event::Asked {
+            request: Request::Cancel,
+            ..
+        }
+    ) {}
+    let kept = store.question(id).expect("read").expect("it");
+    assert_eq!(kept.state, QuestionState::Deferred);
+    // Nothing of all this was shown there.
+    server.send(Envelope::daemon(Frame::Notice {
+        text: "over".to_owned(),
+    }));
+    assert!(matches!(
+        next(&mut colony).await.frame,
+        Frame::Notice { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_that_nobody_answers_in_time_is_kept() {
+    let temp = Temp::new("gateway");
+    let socket = temp.path("gateway.sock");
+    let (server, mut events) = Server::bind(&socket, None).expect("bind");
+    let patience = Patience {
+        live: Duration::from_millis(100),
+        ..Patience::default()
+    };
+    let (store, confirmer) = asker(&server, &Kind::Resident, patience);
+    let mut client = attach(&socket, &mut events, None, false).await;
+
+    said(asks(&confirmer, "touch a")).await.expect_err("held");
+    let live = question(&mut client).await;
+    // Said again under the same id, and now it says until when.
+    let again = next(&mut client).await.frame;
+    let Frame::Confirm { id, until, .. } = again else {
+        panic!("expected a confirmation, and got {again:?}");
+    };
+    assert_eq!(id, live);
+    assert!(until.is_some());
+
+    // The same call does not make a second question.
+    let blocked = said(asks(&confirmer, "touch a")).await.expect_err("held");
+    assert!(blocked.reason.contains("asked for the same call before"));
+    assert_eq!(store.open_questions().expect("read").len(), 1);
+
+    // An answer from now on is an event, and the second one is nothing.
+    let allow = Request::Answer {
+        id,
+        decision: Answer::Allow,
+    };
+    client.send(&allow).await.expect("send");
+    client.send(&allow).await.expect("send");
+    assert!(notice(&mut client).await.contains("answered already"));
+    assert_eq!(store.events().expect("events").len(), 1);
+
+    // A button of before there was a store.
+    let old = Request::Answer {
+        id: 1,
+        decision: Answer::Allow,
+    };
+    client.send(&old).await.expect("send");
+    assert!(notice(&mut client).await.contains("no longer open"));
+    assert_eq!(store.events().expect("events").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -570,14 +780,14 @@ async fn a_client_is_known_by_what_it_says_it_is() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_a_client_calls_itself_still_fits_in_a_list() {
+async fn what_a_client_calls_itself_is_kept_whole_on_one_line() {
     let temp = Temp::new("gateway");
     let socket = temp.path("gateway.sock");
     let (server, mut events) = Server::bind(&socket, None).expect("bind");
 
-    // A name with a line end in it would break the list it is printed in, and
-    // one this long would push everything else off the row.
-    let awkward = format!("  bad\nname{}  ", "x".repeat(100));
+    // A name with a line end in it would break the list it is printed in. One
+    // this long names a group of a colony, which nothing less of it finds.
+    let awkward = format!("  bad\nname{}  ", "x".repeat(1000));
     let _client = Client::connect_as(&socket, Some(&awkward))
         .await
         .expect("connect");
@@ -586,8 +796,7 @@ async fn what_a_client_calls_itself_still_fits_in_a_list() {
     };
 
     let said = server.channel(connection).expect("a name");
-    assert_eq!(said, format!("badname{}", "x".repeat(25)));
-    assert_eq!(said.chars().count(), 32);
+    assert_eq!(said, format!("badname{}", "x".repeat(193)));
 
     // A name of nothing at all is no name.
     let _empty = Client::connect_as(&socket, Some("   "))
@@ -719,4 +928,54 @@ async fn a_message_nobody_would_read_is_not_a_delivery() {
         .deliver(&Origin::new("s1", "telegram: 42"), "cron: nightly", "hello")
         .expect_err("nobody to say it to");
     assert!(error.contains("nobody"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_client_that_fell_behind_still_gets_a_message_whole() {
+    let temp = Temp::new("gateway");
+    let socket = temp.path("gateway.sock");
+    let (server, mut events) = Server::bind(&socket, None).expect("bind");
+    let mut chat = Client::connect_durable(&socket, "telegram: 42", false)
+        .await
+        .expect("connect");
+    let Event::Opened { connection } = event(&mut events).await else {
+        panic!("expected an opened event");
+    };
+    assert_eq!(
+        server.hand("telegram: 42", "early", None, "hello"),
+        None,
+        "it has not been greeted"
+    );
+    server.watch(connection, "s-chat");
+
+    // Nobody reads, so the socket fills up and then the fan-out does.
+    let words = "word ".repeat(200);
+    for _ in 0..5_000 {
+        server.send(Envelope::from(
+            "s-chat",
+            Frame::Text {
+                text: words.clone(),
+            },
+        ));
+    }
+    let whole = words.repeat(50);
+    assert_eq!(
+        server.hand("telegram: 42", "reply:s-chat:m-1", None, &whole),
+        Some(connection)
+    );
+    assert_eq!(server.hand("telegram: 7", "k", None, "hello"), None);
+
+    let mut streamed = 0;
+    let mut missed = false;
+    let mut delivered = None;
+    while delivered.is_none() || !missed {
+        match next(&mut chat).await.frame {
+            Frame::Text { .. } => streamed += 1,
+            Frame::Notice { text } => missed |= text.contains("fell behind"),
+            Frame::Deliver { text, .. } => delivered = Some(text),
+            other => panic!("not expected: {other:?}"),
+        }
+    }
+    assert!(streamed < 5_000);
+    assert_eq!(delivered, Some(whole));
 }

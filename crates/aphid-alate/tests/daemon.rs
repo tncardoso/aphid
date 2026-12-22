@@ -161,6 +161,8 @@ async fn a_terminal_gets_a_conversation_of_its_own() {
     client
         .send(&Request::Prompt {
             text: "are you there".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -372,6 +374,8 @@ async fn what_the_agent_remembers_is_on_disk_afterwards() {
     client
         .send(&Request::Prompt {
             text: "remember how the gateway works".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -434,6 +438,8 @@ async fn a_stored_fact_and_the_crontab_reach_the_model() {
     client
         .send(&Request::Prompt {
             text: "what do you know about the plugin API".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -531,6 +537,8 @@ async fn a_run_in_one_session_is_not_published_as_another_sessions() {
     first
         .send(&Request::Prompt {
             text: "say something".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -691,7 +699,9 @@ async fn each_transcript_contains_only_its_own_session() {
 
     first
         .send(&Request::Prompt {
-            text: "first conversation".to_owned(),
+            text: "typed at the left".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -702,7 +712,9 @@ async fn each_transcript_contains_only_its_own_session() {
 
     second
         .send(&Request::Prompt {
-            text: "second conversation".to_owned(),
+            text: "typed at the right".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -719,10 +731,10 @@ async fn each_transcript_contains_only_its_own_session() {
     let first_text = std::fs::read_to_string(path(&a)).expect("the first transcript");
     let second_text = std::fs::read_to_string(path(&b)).expect("the second transcript");
 
-    assert!(first_text.contains("first conversation"), "{first_text}");
+    assert!(first_text.contains("typed at the left"), "{first_text}");
     assert!(first_text.contains("Reply one."), "{first_text}");
     assert!(
-        !first_text.contains("second conversation"),
+        !first_text.contains("typed at the right"),
         "the second conversation leaked into the first's transcript: {first_text}"
     );
     assert!(
@@ -730,10 +742,10 @@ async fn each_transcript_contains_only_its_own_session() {
         "the second conversation leaked into the first's transcript: {first_text}"
     );
 
-    assert!(second_text.contains("second conversation"), "{second_text}");
+    assert!(second_text.contains("typed at the right"), "{second_text}");
     assert!(second_text.contains("Reply two."), "{second_text}");
     assert!(
-        !second_text.contains("first conversation"),
+        !second_text.contains("typed at the left"),
         "the first conversation leaked into the second's transcript: {second_text}"
     );
     assert!(
@@ -811,6 +823,8 @@ async fn a_script_hook_fires_once_per_event_whatever_session_runs() {
     client
         .send(&Request::Prompt {
             text: "say something".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -861,6 +875,8 @@ async fn a_session_can_be_watched_after_it_ended() {
     first
         .send(&Request::Prompt {
             text: "say something".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -967,6 +983,8 @@ async fn each_session_writes_its_own_transcript() {
     client
         .send(&Request::Prompt {
             text: "say something".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -1187,6 +1205,8 @@ async fn a_job_is_written_with_the_conversation_that_asked_for_it() {
     client
         .send(&Request::Prompt {
             text: "schedule the tidy-up".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -1249,6 +1269,8 @@ async fn a_fork_opens_a_second_session_on_the_same_file() {
     client
         .send(&Request::Prompt {
             text: "first".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -1291,6 +1313,8 @@ async fn a_fork_opens_a_second_session_on_the_same_file() {
     client
         .send(&Request::Prompt {
             text: "second".to_owned(),
+            key: None,
+            gather: false,
         })
         .await
         .expect("send");
@@ -1371,6 +1395,66 @@ async fn a_fork_needs_a_message() {
         |envelope| matches!(&envelope.frame, Frame::Notice { text } if text.contains("name a message")),
     )
     .await;
+
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plugin_that_prompts_starts_a_run_in_the_resident_session() {
+    // The bug this is here for: the sink echoed the words to every terminal
+    // and gave them to nobody, so a plugin's `prompt` looked as though it
+    // worked and the agent never heard it.
+    let temp = Temp::new("daemon");
+    let config = quiet();
+    let home = home(&temp, &config);
+    let socket = home.socket();
+
+    // Once: the run it starts ends a turn too, and would prompt again for ever.
+    temp.write(
+        "test/.aphid/plugins/nudge.rhai",
+        "fn apply(ctx) {\n\
+             on(\"agent/turn-end\", |cx, e| {\n\
+                 if state().nudged != true {\n\
+                     state(#{ nudged: true });\n\
+                     prompt(\"and then tidy up\");\n\
+                 }\n\
+             });\n\
+         }\n",
+    );
+
+    let (stream_fn, script) = scripted([Turn::text("Done."), Turn::text("Tidied.")]);
+    let daemon = tokio::spawn(daemon::run(Options {
+        home,
+        config,
+        model: Some(dummy_model()),
+        stream_fn: Some(stream_fn),
+        sessions_dir: temp.path("sessions"),
+    }));
+
+    let mut client = attach(&socket).await;
+    greeting(&mut client).await;
+    client
+        .send(&Request::Prompt {
+            text: "do the thing".to_owned(),
+            key: None,
+            gather: false,
+        })
+        .await
+        .expect("send");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while script.request_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the plugin's prompt never reached the agent");
+
+    let asked = script.requests();
+    assert!(asked[1].contains("and then tidy up"), "{}", asked[1]);
+    // The resident session's, and not the terminal's: nothing that was said
+    // in one is in the other.
+    assert!(!asked[1].contains("do the thing"), "{}", asked[1]);
 
     daemon.abort();
 }

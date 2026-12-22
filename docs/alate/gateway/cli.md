@@ -73,6 +73,7 @@ connects and closes, and thus it leaves no conversation behind it.
 | `/fork <id>:<message>` | Continue the branch at that message in a new conversation, and look at it. |
 | `/rename <id>:<message> <name>` | Give a name to the branch that holds that message. |
 | `/new` | Start another conversation in this terminal. |
+| `/questions` | Show the oldest permission question that is open. |
 | `/log` | Show or hide notices, heartbeats and jobs. |
 | `/clear` | Clear the screen. The memory does not change. |
 | `/help` | Print this list. |
@@ -82,6 +83,19 @@ connects and closes, and thus it leaves no conversation behind it.
 | --- | --- |
 | `Esc` | Stop the run in this session. |
 | `Ctrl-C` | Detach. |
+
+A permission question has its own keys:
+
+| Key | Effect |
+| --- | --- |
+| `y`, `Enter` | Allow this call. |
+| `a` | Allow, and remember the answer. |
+| `n`, `Esc` | Deny. |
+| `l` | Later. The question goes away and stays open. The full text goes to the conversation. |
+
+The question box shows the first lines of a long call. Press `l` to read all of
+it, and then `/questions` to answer. If more questions wait, `/questions` shows
+the next one. Refer to [Permissions](../../alate.md#permissions).
 
 In the `/sessions` list the keys are different:
 

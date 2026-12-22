@@ -12,10 +12,23 @@
 //!           ◄─sendMessage──         └─◄ frames ─────────────────────────
 //! ```
 //!
-//! A chat connects when it first says something, and not before. An alate
-//! nobody has messaged therefore still has nobody attached, and still refuses a
-//! tool that asks permission with nobody there — which is the behaviour that
-//! keeps an unattended alate from talking itself into anything overnight.
+//! Each allowed chat is connected from the start, so a job that was scheduled
+//! in one can reach it. A tool that asks permission waits a few minutes for a
+//! button. After that it is told that it did not run, and its question comes to
+//! the chat once more, as a message that says until when it can be answered. An
+//! unattended alate can therefore ask for anything overnight, and does none of
+//! it until a person has pressed a button.
+//!
+//! # What is not lost
+//!
+//! Telegram forgets an update when the next `getUpdates` asks for one after
+//! it. So the bridge does not ask past a message until the daemon has said the
+//! message is on its disk. The key of a message is the update's own number, and
+//! an update that comes a second time therefore does nothing.
+//!
+//! The other way it is the same. What the agent says in a chat stays in the
+//! daemon's outbox until Telegram has taken it, so an answer that was written
+//! while Telegram was away arrives when it is back.
 //!
 //! # Who may talk
 //!
@@ -33,17 +46,18 @@ mod voice;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
-pub use api::{API, Api, ApiFn, Call, Fetch, Live};
+pub use api::{API, Api, ApiFn, Call, Error, Fetch, Live};
 
 use crate::config::Telegram;
-use crate::gateway::Publisher;
 use crate::gateway::wire::{Answer, Frame, Request};
+use crate::gateway::{Ask, Publisher, deliver};
 
 /// The longest message Telegram takes, in characters.
 const LIMIT: usize = 4096;
@@ -52,6 +66,15 @@ const LIMIT: usize = 4096;
 /// any of them. A bot with no network must not ask as fast as it can fail.
 const BACKOFF: Duration = Duration::from_secs(5);
 const LONGEST: Duration = Duration::from_secs(60);
+
+/// How long the daemon has to say a message is on its disk, and how long to
+/// wait before the message is asked for again when it did not.
+const PATIENCE: Duration = Duration::from_secs(5);
+const PAUSE: Duration = Duration::from_secs(1);
+
+/// How often a message is tried on one connection. After that the chat attaches
+/// again, because the daemon may have no session behind this one.
+const TRIES: u32 = 6;
 
 /// What `/start` answers with.
 const HELP: &str = "Say anything and the agent answers.\n\
@@ -79,8 +102,24 @@ struct Shared {
     api: ApiFn,
     socket: PathBuf,
     tools: bool,
+    parts: Parts,
     #[cfg(feature = "voice")]
     voice: Option<crate::voice::TranscribeFn>,
+}
+
+/// How much of a message each chat has.
+///
+/// A long message is several here, and one of them can fail. The next attempt
+/// goes on from there. A chat is given one message at a time, so one entry for
+/// each is enough, and it is kept when the chat attaches again.
+type Parts = Arc<Mutex<HashMap<i64, Part>>>;
+
+#[derive(Clone, Debug, Default)]
+struct Part {
+    /// The key of the message.
+    key: String,
+    /// How many of its chunks have gone.
+    gone: usize,
 }
 
 /// Start the bridge. It runs until the task is dropped or aborted.
@@ -115,6 +154,7 @@ async fn run(bridge: Bridge) {
         api: api.clone(),
         socket,
         tools: config.tools,
+        parts: Parts::default(),
         #[cfg(feature = "voice")]
         voice,
     };
@@ -174,12 +214,18 @@ async fn run(bridge: Bridge) {
             continue;
         };
         for update in updates {
-            // Moved past first, whatever happens next: an update that cannot be
-            // handled must not be delivered again for ever.
-            if let Some(id) = update.get("update_id").and_then(Value::as_i64) {
+            let id = update.get("update_id").and_then(Value::as_i64);
+            // What comes after a message that is not safe waits with it, or the
+            // two would change places. Everything else an update can hold is
+            // moved past, whatever came of it: one that cannot be handled must
+            // not be delivered again for ever.
+            if !handle(id, update, &mut state, &config, &shared, &notices).await {
+                tokio::time::sleep(PAUSE).await;
+                break;
+            }
+            if let Some(id) = id {
                 state.offset = state.offset.max(id + 1);
             }
-            handle(update, &mut state, &config, &shared, &notices).await;
         }
     }
 }
@@ -190,7 +236,11 @@ struct State {
     /// The next update wanted. Telegram forgets everything below it.
     offset: i64,
     /// A connection for each chat that has talked.
-    chats: HashMap<i64, UnboundedSender<Request>>,
+    chats: HashMap<i64, UnboundedSender<Ask>>,
+    /// How many times in a row a message did not reach the daemon.
+    missed: u32,
+    /// The chats told that the agent cannot be reached, until it can.
+    unreachable: HashSet<i64>,
     /// The chats already told they are not allowed. Told once, so a stranger
     /// cannot make the bot answer them for ever.
     refused: HashSet<i64>,
@@ -200,17 +250,20 @@ struct State {
     deafened: HashSet<i64>,
 }
 
-/// One update.
+/// One update. `false` when it holds something for the agent that is not safe
+/// yet, and has to be asked for again.
 async fn handle(
+    id: Option<i64>,
     update: &Value,
     state: &mut State,
     config: &Telegram,
     shared: &Shared,
     notices: &Publisher,
-) {
+) -> bool {
+    let key = id.map(|id| format!("telegram:{id}"));
     if let Some(message) = update.get("message") {
         let Some(chat) = message.pointer("/chat/id").and_then(Value::as_i64) else {
-            return;
+            return true;
         };
         let text = message
             .get("text")
@@ -221,17 +274,16 @@ async fn handle(
 
         // A photo, a sticker, somebody joining: nothing an agent can read.
         if text.is_empty() && recording.is_none() {
-            return;
+            return true;
         }
 
         if !config.chats.contains(&chat) {
             refuse(chat, state, shared).await;
-            return;
+            return true;
         }
 
         if let Some(file) = recording {
-            heard(chat, file, state, shared, notices).await;
-            return;
+            return heard(chat, key, file, state, shared, notices).await;
         }
 
         match command(text) {
@@ -246,15 +298,21 @@ async fn handle(
             }
             Command::Say(text) => {
                 tracing::info!(chat, "telegram: message");
-                to(chat, Request::Prompt { text }, state, shared, notices).await;
+                let prompt = Request::Prompt {
+                    text,
+                    key,
+                    gather: false,
+                };
+                return safely(chat, prompt, state, shared, notices).await;
             }
         }
-        return;
+        return true;
     }
 
     if let Some(query) = update.get("callback_query") {
         answered(query, state, config, shared, notices).await;
     }
+    true
 }
 
 /// A button was pressed on a permission question.
@@ -289,8 +347,8 @@ async fn answered(
     }
 
     // Take the buttons off, so an old question cannot be answered twice. The
-    // second answer would be dropped by the daemon anyway — the first one for
-    // an id wins — but a button that does nothing is worse than no button.
+    // daemon would refuse the second answer anyway — the first one for an id
+    // wins — but a button that does nothing is worse than no button.
     if let Some(message) = query.pointer("/message/message_id").and_then(Value::as_i64) {
         let _ = shared
             .api
@@ -318,20 +376,42 @@ async fn answered(
 /// Send a request to a chat's connection, opening one if it has none.
 async fn to(chat: i64, request: Request, state: &mut State, shared: &Shared, notices: &Publisher) {
     if let Some(sender) = connection(chat, state, shared, notices).await {
-        let _ = sender.send(request);
+        let _ = sender.send(request.into());
     }
 }
 
+/// Send a message to a chat's connection, and wait until the daemon has it on
+/// its disk.
+async fn safely(
+    chat: i64,
+    request: Request,
+    state: &mut State,
+    shared: &Shared,
+    notices: &Publisher,
+) -> bool {
+    let Some(sender) = connection(chat, state, shared, notices).await else {
+        return false;
+    };
+    if deliver(&sender, request, PATIENCE).await {
+        state.missed = 0;
+        return true;
+    }
+    tracing::warn!(chat, "telegram: message not accepted, asking again");
+    state.missed += 1;
+    if state.missed >= TRIES {
+        state.missed = 0;
+        state.chats.remove(&chat);
+    }
+    false
+}
+
 /// A chat's connection, opening one if it has none.
-///
-/// Split out of [`to`] because a recording is read by a task of its own, which
-/// needs the sender before it starts and cannot reach [`State`] once it has.
 async fn connection(
     chat: i64,
     state: &mut State,
     shared: &Shared,
     notices: &Publisher,
-) -> Option<UnboundedSender<Request>> {
+) -> Option<UnboundedSender<Ask>> {
     // A connection whose task has ended leaves a closed sender behind. Attach
     // again rather than dropping what was said into it.
     if state
@@ -347,9 +427,14 @@ async fn connection(
         None => match chat::open(chat, shared.clone()).await {
             Ok(sender) => {
                 state.chats.insert(chat, sender.clone());
+                state.unreachable.remove(&chat);
                 Some(sender)
             }
             Err(error) => {
+                // Once, because the message that wanted it is tried again.
+                if !state.unreachable.insert(chat) {
+                    return None;
+                }
                 tracing::error!(chat, %error, "telegram: chat could not attach");
                 notices.send(Frame::Notice {
                     text: format!("telegram: chat {chat} could not attach: {error}"),
@@ -363,24 +448,33 @@ async fn connection(
 
 /// A chat sent a recording.
 ///
-/// The work is a task of its own and not a step of the poll loop: fetching and
-/// reading take seconds, and the loop is what serves every other chat. The
-/// price is that order within one chat is no longer promised.
-async fn heard(chat: i64, file: String, state: &mut State, shared: &Shared, notices: &Publisher) {
+/// The daemon is told about it before anybody reads it, because fetching and
+/// reading take seconds in which the alate can stop. It then asks this bridge
+/// for the words, and asks again after a restart. See [`voice`].
+async fn heard(
+    chat: i64,
+    key: Option<String>,
+    file: String,
+    state: &mut State,
+    shared: &Shared,
+    notices: &Publisher,
+) -> bool {
     if !listens(shared) {
         deafen(chat, state, shared).await;
-        return;
+        return true;
     }
-
-    let Some(sender) = connection(chat, state, shared, notices).await else {
-        return;
+    let Some(key) = key else {
+        return true;
     };
     tracing::info!(chat, "telegram: recording");
-
-    #[cfg(feature = "voice")]
-    tokio::spawn(voice::read(chat, file, shared.clone(), sender));
-    #[cfg(not(feature = "voice"))]
-    let _ = (file, sender);
+    safely(
+        chat,
+        Request::Recording { key, file },
+        state,
+        shared,
+        notices,
+    )
+    .await
 }
 
 /// Whether this alate has anything to read a recording with.
@@ -479,12 +573,15 @@ fn decision(data: &str) -> Option<(u64, Answer)> {
     Some((id.parse().ok()?, answer))
 }
 
-/// The word shown on the button that was pressed.
+/// The words shown on the button that was pressed.
+///
+/// What was said, and not what came of it. The daemon knows whether the
+/// question was still open, and says so in the chat when it was not.
 fn told(answer: Answer) -> &'static str {
     match answer {
-        Answer::Allow => "allowed",
-        Answer::AllowAlways => "allowed, and from now on",
-        Answer::Deny => "denied",
+        Answer::Allow => "you said: allow",
+        Answer::AllowAlways => "you said: allow, and from now on",
+        Answer::Deny => "you said: deny",
     }
 }
 

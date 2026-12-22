@@ -50,6 +50,13 @@ a build with no bot does not need the HTTP client.
 $ cargo install --path crates/aphid-cli --features telegram
 ```
 
+If you have [just](https://github.com/casey/just), `just install` does the same
+work. It sends its arguments to cargo:
+
+```console
+$ just install --features telegram
+```
+
 ## Give it a key
 
 ```console

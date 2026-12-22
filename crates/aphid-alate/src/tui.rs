@@ -14,7 +14,7 @@
 //! Nothing here owns a conversation. The session opened for this terminal ends
 //! when the terminal does; the resident session and anything a job ran do not.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use aphid_code::plugins::permissions::Decision;
 use aphid_code::tui::input::{Action, Input};
@@ -24,16 +24,18 @@ use aphid_code::tui::render::ScrollbackCache;
 use aphid_code::tui::runtime::{
     self, Cmd, Draw, Effects, Hub, Program, Subs, Timer, restore, setup,
 };
-use aphid_code::tui::scrollback::{Scrollback, Viewport};
+use aphid_code::tui::scrollback::{Scrollback, Viewport, wrap};
 use aphid_code::tui::status::Status;
 use aphid_code::tui::tree::{SessionTree, TreeAction, TreeSession};
+use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::widgets::Paragraph;
 use std::time::Duration;
 
-use crate::gateway::wire::{Answer, Envelope, Frame as Wire, Request};
+use crate::gateway::question::until as when;
+use crate::gateway::wire::{Answer, Envelope, Frame as Wire, Request, Risk};
 use crate::gateway::{Client, Reader, Writer};
 use crate::home::Home;
 
@@ -42,6 +44,9 @@ const FRAME: Duration = Duration::from_millis(33);
 
 /// The input box grows to this many rows, then scrolls.
 const MAX_INPUT_ROWS: u16 = 4;
+
+/// The columns of a question that the modal has room for in a terminal of 80.
+const MODAL_WIDTH: usize = 68;
 
 /// How many transcript lines PageUp and PageDown move.
 const PAGE_LINES: usize = 10;
@@ -53,6 +58,7 @@ const HELP: &str = "\
 /fork <id>:<message>  continue a branch from that message, in a new session
 /rename <id>:<message> <name>  name the branch that holds that message
 /new           start another conversation here
+/questions     the oldest question that waits for your answer
 /log           show or hide notices, heartbeats and jobs
 /clear         clear this screen, not the alate's memory
 /help          this
@@ -87,6 +93,40 @@ pub enum Effect {
     Quit,
 }
 
+/// A question this terminal can answer.
+struct Question {
+    id: u64,
+    tool: String,
+    summary: String,
+    risk: Risk,
+    until: Option<DateTime<Utc>>,
+}
+
+impl Question {
+    /// The question as the modal draws it, which has no way to scroll.
+    fn modal(&self) -> Modal {
+        /// Lines of the call that a small terminal still has room for.
+        const LINES: usize = 10;
+        let mut lines = wrap(&self.summary, MODAL_WIDTH);
+        if lines.len() > LINES {
+            let more = lines.len() - LINES;
+            lines.truncate(LINES);
+            lines.push(format!("… and {more} more lines. [l] shows all of it."));
+        }
+        lines.push(String::new());
+        if let Some(until) = self.until {
+            lines.push(format!("It waits until {}.", when(until)));
+        }
+        lines.push("[l] later: it stays open, and /questions brings it back".to_owned());
+        Modal::Confirm(Confirm {
+            id: self.id,
+            tool: self.tool.clone(),
+            summary: lines.join("\n"),
+            risk: self.risk.into(),
+        })
+    }
+}
+
 /// Everything the attached terminal holds.
 pub struct App {
     /// One for each session looked at. Switching draws a different one rather
@@ -99,7 +139,11 @@ pub struct App {
     input: Input,
     status: Status,
     instance: String,
+    /// The question on screen, over everything else.
     modal: Option<Modal>,
+    /// The questions that nobody has answered yet, the oldest first. The one in
+    /// `modal` is among them.
+    questions: VecDeque<Question>,
     /// The session list on screen, while one is. It holds what the daemon last
     /// said there was, so a list that changes under the cursor is a `set_rows`
     /// and not a reopen.
@@ -111,9 +155,6 @@ pub struct App {
     /// A fork was asked for: the next replay is of the new session, and the
     /// terminal moves to it.
     forking: bool,
-    /// The confirmation on screen, and the channel the modal answers into. The
-    /// modal type wants a sender, so it gets a local one and the answer is
-    /// carried to the daemon from the other end.
     /// Whether notices, heartbeats and jobs are drawn. On by default: watching
     /// an alate work between prompts is most of the reason to attach.
     show_log: bool,
@@ -211,6 +252,7 @@ impl App {
             status: Status::default(),
             instance: instance.to_owned(),
             modal: None,
+            questions: VecDeque::new(),
             picker: None,
             tree: None,
             tree_wanted: false,
@@ -536,18 +578,39 @@ impl App {
                 tool,
                 summary,
                 risk,
+                to: _,
+                until,
             } => {
-                // The daemon's own id travels with the question and comes back
-                // with the answer, so nothing local has to remember it. It
-                // takes the screen from a list that is only being browsed.
-                self.picker = None;
-                self.tree = None;
-                self.modal = Some(Modal::Confirm(Confirm {
+                let question = Question {
                     id,
                     tool,
                     summary,
-                    risk: risk.into(),
-                }));
+                    risk,
+                    until,
+                };
+                // Said again when the tool stops waiting. One that was put
+                // aside stays there.
+                if let Some(known) = self.questions.iter_mut().find(|known| known.id == id) {
+                    *known = question;
+                    if self.asking() == Some(id) {
+                        self.modal = None;
+                        self.show_question(id);
+                    }
+                } else {
+                    self.questions.push_back(question);
+                    if self.modal.is_none() {
+                        self.show_question(id);
+                    }
+                }
+            }
+            Wire::Settled { id } => {
+                self.questions.retain(|question| question.id != id);
+                if self.asking() == Some(id) {
+                    self.modal = None;
+                    self.scrollback()
+                        .push_notice("── that question is no longer open ──");
+                    self.more_questions();
+                }
             }
             // Everything below is a conversation's, so it is drawn into that
             // conversation's view whether or not it is the one on screen.
@@ -620,9 +683,57 @@ impl App {
         Cmd::none()
     }
 
+    /// The question on screen, by id.
+    fn asking(&self) -> Option<u64> {
+        match &self.modal {
+            Some(Modal::Confirm(confirm)) => Some(confirm.id),
+            _ => None,
+        }
+    }
+
+    /// Put a question on screen. It takes the screen from a list that is only
+    /// being browsed.
+    fn show_question(&mut self, id: u64) {
+        if let Some(question) = self.questions.iter().find(|question| question.id == id) {
+            self.picker = None;
+            self.tree = None;
+            self.modal = Some(question.modal());
+        }
+    }
+
+    /// Say that others wait, and do not put the next one on screen: the key
+    /// that answered the last one can come twice.
+    fn more_questions(&mut self) {
+        let count = self.questions.len();
+        if count > 0 {
+            self.scrollback().push_notice(format!(
+                "── {count} open question{}: /questions shows the oldest ──",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+    }
+
+    /// Put the question on screen aside, with all of it in the conversation to
+    /// be read there.
+    fn later(&mut self) {
+        let Some(id) = self.asking() else {
+            return;
+        };
+        self.modal = None;
+        if let Some(question) = self.questions.iter().find(|question| question.id == id) {
+            let text = format!("{} asks to run:\n{}", question.tool, question.summary);
+            self.scrollback().push_notice(text);
+        }
+        self.more_questions();
+    }
+
     /// Handle one keypress.
     fn keyed(&mut self, key: KeyEvent) -> Cmd<Effect> {
         if self.modal.is_some() {
+            if matches!(key.code, KeyCode::Char('l' | 'L')) {
+                self.later();
+                return Cmd::none();
+            }
             let decision = match key.code {
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(Decision::Allow),
                 KeyCode::Char('a' | 'A') => Some(Decision::AllowAlways),
@@ -632,6 +743,8 @@ impl App {
             if let Some(decision) = decision
                 && let Some(Modal::Confirm(confirm)) = self.modal.take()
             {
+                self.questions.retain(|question| question.id != confirm.id);
+                self.more_questions();
                 return ask(Request::Answer {
                     id: confirm.id,
                     decision: answer_of(decision),
@@ -695,14 +808,12 @@ impl App {
                 }
                 // Not echoed here: the daemon sends the prompt back to
                 // everybody watching, so echoing would show it twice.
-                None => ask(Request::Prompt { text: line }),
+                None => ask(Request::prompt(line)),
             },
             // The alate terminal has no shell of its own, so a `!` line goes
             // to the agent as a message, exactly as it did before `!` meant
             // something to the coding agent's terminal.
-            Action::Bang(command) => ask(Request::Prompt {
-                text: format!("!{command}"),
-            }),
+            Action::Bang(command) => ask(Request::prompt(format!("!{command}"))),
         }
     }
 
@@ -817,6 +928,13 @@ impl App {
             "sessions" => {
                 self.picker = Some(Picker::new("sessions", Vec::new()));
                 ask(Request::Sessions)
+            }
+            "questions" => {
+                match self.questions.front().map(|question| question.id) {
+                    Some(id) => self.show_question(id),
+                    None => self.scrollback().push_notice("no question is open"),
+                }
+                Cmd::none()
             }
             "new" => ask(Request::New),
             "tree" => self.open_tree(),

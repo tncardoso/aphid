@@ -4,6 +4,14 @@
 //! failure back off and dial again — with every failure reported as a
 //! [`Frame::Notice`] and none of them fatal. A colony with no relay is a reason
 //! to have no colony, not a reason for the alate not to wake up.
+//!
+//! # What is not lost
+//!
+//! The bridge remembers how far it has read, and asks for everything since, so
+//! a mention from a time when nobody listened wakes the agent when somebody
+//! does. It reads a little further back than that: two events of the same
+//! second are not told apart by their time, and a clock can be wrong. The key
+//! of a message is its event's own id, so what comes twice does nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -20,11 +28,13 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use super::chat;
+use super::outgoing::Outgoing;
 use super::relay::RelayFn;
 use super::tools::{Outbound, Shared};
 use crate::config::Colony as Config;
-use crate::gateway::Publisher;
 use crate::gateway::wire::{Frame, Request};
+use crate::gateway::{Ask, Publisher, deliver};
+use crate::store::Store;
 
 /// How long to wait after the first failed dial, and the longest to wait after
 /// any of them. The ladder [`crate::telegram`] uses, for the same reason: a
@@ -37,6 +47,12 @@ const WATCHING: &str = "colony";
 
 /// How many ids to keep for the `previous` tag on what is said next.
 const RECENT: usize = 8;
+
+/// How far behind the last message handled to start reading, in seconds.
+const OVERLAP: u64 = 60;
+
+/// How long the daemon has to say a message is on its disk.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What to start a bridge with.
 pub struct Bridge {
@@ -57,6 +73,8 @@ pub struct Bridge {
     pub colony: Shared,
     /// The other end of it.
     pub outbound: UnboundedReceiver<Outbound>,
+    /// Where it is written how far this bridge has read.
+    pub store: Arc<Store>,
 }
 
 /// How to open a connection. The seam a test replaces.
@@ -81,7 +99,9 @@ async fn run(bridge: Bridge) {
         notices,
         colony,
         mut outbound,
+        store,
     } = bridge;
+    let cursor = format!("colony:{}", config.relay);
 
     let retry = match config.interval() {
         Ok(retry) => retry,
@@ -93,13 +113,19 @@ async fn run(bridge: Bridge) {
         }
     };
 
+    let mut outgoing = Outgoing::new(
+        store.clone(),
+        keys.clone(),
+        config.relay.clone(),
+        notices.clone(),
+    );
     let mut wait = BACKOFF.min(retry);
     // A streak of failures is reported once. A colony that is down for an hour
     // should not write seven hundred lines into `alate.log`.
     let mut complaining = true;
 
     loop {
-        match (connect)().await {
+        match away(connect(), &outgoing, &mut outbound).await {
             Err(why) => {
                 if complaining {
                     notices.send(Frame::Notice {
@@ -107,7 +133,7 @@ async fn run(bridge: Bridge) {
                     });
                     complaining = false;
                 }
-                tokio::time::sleep(wait).await;
+                away(tokio::time::sleep(wait), &outgoing, &mut outbound).await;
                 wait = (wait * 2).min(LONGEST);
                 continue;
             }
@@ -130,14 +156,44 @@ async fn run(bridge: Bridge) {
                     recent: HashMap::new(),
                     reading: HashMap::new(),
                     notices: notices.clone(),
+                    store: store.clone(),
+                    cursor: cursor.clone(),
+                    missed: Missed::default(),
                 };
-                session.serve(&mut outbound).await;
+                session.serve(&mut outbound, &mut outgoing).await;
+                outgoing.lost();
 
                 notices.send(Frame::Notice {
                     text: "colony: the connection went; dialling again".to_owned(),
                 });
-                tokio::time::sleep(wait).await;
+                away(tokio::time::sleep(wait), &outgoing, &mut outbound).await;
             }
+        }
+    }
+}
+
+/// Do something that is not listening to a colony, and serve the tools
+/// meanwhile.
+///
+/// What they say is kept, and goes when there is a connection. What they want
+/// to read is not here, and they are told so at once.
+async fn away<T>(
+    until: impl Future<Output = T>,
+    outgoing: &Outgoing,
+    outbound: &mut UnboundedReceiver<Outbound>,
+) -> T {
+    let mut until = std::pin::pin!(until);
+    loop {
+        tokio::select! {
+            done = &mut until => return done,
+            Some(request) = outbound.recv() => match request {
+                Outbound::Say { group, text, mentions, done } => {
+                    let _ = done.send(outgoing.keep(&group, &text, &mentions, &[]));
+                }
+                Outbound::Read { done, .. } => {
+                    let _ = done.send(Err("the colony cannot be reached now".to_owned()));
+                }
+            },
         }
     }
 }
@@ -155,7 +211,7 @@ struct Session {
     /// Opened lazily on the first waking message, the same "a chat connects
     /// when it first says something" rule Telegram follows — which is what
     /// keeps an unattended alate from having a session open in every channel.
-    groups: HashMap<GroupId, UnboundedSender<Request>>,
+    groups: HashMap<GroupId, UnboundedSender<Ask>>,
     /// The groups this agent is in, as the relay's 39002 events said.
     mine: HashSet<GroupId>,
     /// The newest ids in each group, for the `previous` tag.
@@ -163,6 +219,24 @@ struct Session {
     /// A `colony_read` in flight: what it has collected, and who is waiting.
     reading: HashMap<String, Reading>,
     notices: Publisher,
+    store: Arc<Store>,
+    /// The name of this colony's cursor in the store.
+    cursor: String,
+    missed: Missed,
+}
+
+/// What was said while nobody listened, until the relay has sent all of it.
+///
+/// A relay sends the newest first, so nothing here can be acted on as it
+/// comes: the cursor would pass over what is still on its way.
+#[derive(Default)]
+struct Missed {
+    /// When this subscription began. What is older was missed.
+    began: Timestamp,
+    /// `None` once the relay has said that this was all.
+    held: Option<Vec<Event>>,
+    /// The newest message handled, which the cursor moves to.
+    newest: u64,
 }
 
 /// One short-lived `REQ` a tool is waiting on.
@@ -174,24 +248,44 @@ struct Reading {
 
 impl Session {
     /// Announce, subscribe, and carry messages until the connection goes.
-    async fn serve(&mut self, outbound: &mut UnboundedReceiver<Outbound>) {
+    async fn serve(&mut self, outbound: &mut UnboundedReceiver<Outbound>, outgoing: &mut Outgoing) {
         if let Err(why) = self.announce().await {
             self.notice(&why);
             return;
         }
 
         loop {
+            // Also what was said before this connection.
+            if let Err(why) = outgoing.send(&self.relay).await {
+                self.notice(&why);
+                break;
+            }
+            let alarm = outgoing.alarm();
+
             tokio::select! {
                 message = self.relay.recv() => match message {
-                    Some(message) => self.arrived(&message).await,
+                    Some(message) => {
+                        if let Err(why) = self.arrived(&message, outgoing).await {
+                            // Dialling again reads from the cursor, which is
+                            // still behind the message that failed.
+                            self.notice(&why);
+                            break;
+                        }
+                    }
                     None => break,
                 },
                 request = outbound.recv() => match request {
-                    Some(request) => self.asked(request).await,
+                    Some(request) => {
+                        if let Err(why) = self.asked(request, outgoing).await {
+                            self.notice(&why);
+                            break;
+                        }
+                    }
                     // The tools' half has gone, which means the alate is
                     // stopping.
                     None => break,
                 },
+                () = tokio::time::sleep(alarm.unwrap_or_default()), if alarm.is_some() => {}
             }
         }
     }
@@ -217,6 +311,23 @@ impl Session {
             }
         }
 
+        let now = Timestamp::now();
+        let read = self
+            .store
+            .cursor(&self.cursor, now.as_secs())
+            .map_err(|error| error.to_string())?;
+        // The first start of all has nothing behind it.
+        let since = if read >= now.as_secs() {
+            now
+        } else {
+            Timestamp::from_secs(read.saturating_sub(OVERLAP))
+        };
+        self.missed = Missed {
+            began: now,
+            held: Some(Vec::new()),
+            newest: 0,
+        };
+
         let me = self.keys.public_key();
         let letter = SingleLetterTag::from_char('p').map_err(|_| "p is not a letter".to_owned())?;
         self.relay
@@ -230,16 +341,20 @@ impl Session {
                     Filter::new().kind(Kind::GroupMetadata),
                     // Who everybody is, so a mention can be written by name.
                     Filter::new().kind(Kind::Metadata),
-                    // Live traffic only. What was said before this agent woke
-                    // up is `colony_read`'s job, not a backlog of prompts.
-                    Filter::new().kind(nostr_chat::CHAT).since(Timestamp::now()),
+                    // From where this bridge had read to. What was said before
+                    // the agent was ever here is `colony_read`'s job.
+                    Filter::new().kind(nostr_chat::CHAT).since(since),
                 ],
             )
             .await
     }
 
-    /// Something the colony said.
-    async fn arrived(&mut self, message: &RelayMessage<'_>) {
+    /// Something the colony said. Fails when the daemon did not take it.
+    async fn arrived(
+        &mut self,
+        message: &RelayMessage<'_>,
+        outgoing: &mut Outgoing,
+    ) -> Result<(), String> {
         match message {
             RelayMessage::Event {
                 subscription_id,
@@ -249,24 +364,33 @@ impl Session {
                     if aphid_nostr::filter::matches_live(&reading.filter, event) {
                         reading.found.push(event.clone().into_owned());
                     }
-                    return;
+                    return Ok(());
                 }
-                self.watched(event).await;
+                self.watched(event).await?;
             }
             RelayMessage::EndOfStoredEvents(id) => {
+                if id.as_str() == WATCHING {
+                    return self.caught_up().await;
+                }
                 self.finished(id.as_str());
             }
             RelayMessage::Ok {
-                status: false,
+                event_id,
+                status,
                 message,
-                ..
-            } => self.notice(message),
+            } => {
+                // The bridge's own requests are answered here too, and those
+                // it only hears about when they fail.
+                if !outgoing.answered(event_id, *status, message)? && !status {
+                    self.notice(message);
+                }
+            }
             RelayMessage::Closed {
                 subscription_id,
                 message,
             } => {
                 if self.finished(subscription_id.as_str()) {
-                    return;
+                    return Ok(());
                 }
                 self.notice(&format!("a subscription closed: {message}"));
                 // The one recovery NIP-01 leaves. The bridge knows what it
@@ -278,10 +402,42 @@ impl Session {
             RelayMessage::Notice(text) => self.notice(text),
             _ => {}
         }
+        Ok(())
+    }
+
+    /// The relay has sent everything that was missed.
+    async fn caught_up(&mut self) -> Result<(), String> {
+        let mut missed = self.missed.held.take().unwrap_or_default();
+        missed.sort_by_key(|event| event.created_at);
+        for event in &missed {
+            self.said(event, true).await?;
+        }
+        self.read_to(self.missed.newest)
+    }
+
+    /// A message was handled, whether or not it woke anybody.
+    fn handled(&mut self, event: &Event) -> Result<(), String> {
+        // Never ahead of this clock: one message dated next year would pass
+        // over everything until then.
+        let at = event.created_at.min(Timestamp::now()).as_secs();
+        if at <= self.missed.newest {
+            return Ok(());
+        }
+        self.missed.newest = at;
+        if self.missed.held.is_some() {
+            return Ok(());
+        }
+        self.read_to(at)
+    }
+
+    fn read_to(&self, at: u64) -> Result<(), String> {
+        self.store
+            .advance(&self.cursor, at)
+            .map_err(|error| error.to_string())
     }
 
     /// An event on the standing subscription.
-    async fn watched(&mut self, event: &Event) {
+    async fn watched(&mut self, event: &Event) -> Result<(), String> {
         match event.kind {
             Kind::Metadata => self.named(event),
             Kind::GroupMembers => self.membership(event),
@@ -294,9 +450,13 @@ impl Session {
                         .or_default();
                 }
             }
-            kind if kind == nostr_chat::CHAT => self.said(event).await,
+            kind if kind == nostr_chat::CHAT => match &mut self.missed.held {
+                Some(held) if event.created_at < self.missed.began => held.push(event.clone()),
+                _ => self.said(event, false).await?,
+            },
             _ => {}
         }
+        Ok(())
     }
 
     /// Somebody said what they are called.
@@ -328,49 +488,56 @@ impl Session {
         self.colony.directory_mut().groups.insert(id, inside);
     }
 
-    /// Somebody said something.
-    async fn said(&mut self, event: &Event) {
-        let Some(named) = nostr_chat::group_of(event) else {
-            return;
-        };
-        let Ok(id) = GroupId::parse(named) else {
-            return;
+    /// Somebody said something. `missed` when nobody was listening then, and
+    /// more like it is coming.
+    async fn said(&mut self, event: &Event, missed: bool) -> Result<(), String> {
+        let Some(id) = nostr_chat::group_of(event).and_then(|named| GroupId::parse(named).ok())
+        else {
+            return self.handled(event);
         };
 
         // Remembered whether or not it wakes anybody: the `previous` tag on
         // what this agent says next should point at what it actually saw.
         let recent = self.recent.entry(id.clone()).or_default();
-        recent.insert(0, event.id);
-        recent.truncate(RECENT);
-
-        if !self.wakes(event, &id) {
-            return;
+        if !recent.contains(&event.id) {
+            recent.insert(0, event.id);
+            recent.truncate(RECENT);
         }
 
+        if self.wakes(event, &id) {
+            self.wake(event, &id, missed).await?;
+        }
+        self.handled(event)
+    }
+
+    /// Give a message to the conversation of its group, and wait until the
+    /// daemon has it on its disk.
+    async fn wake(&mut self, event: &Event, id: &GroupId, missed: bool) -> Result<(), String> {
         let who = self.colony.directory().name_of(&event.pubkey);
-        let label = self.label(&id);
-        let text = wrap(&label, &who, event);
+        let label = self.label(id);
 
         // The connection is opened on the first message that wakes the agent
-        // for this group, and not before.
-        if !self.groups.contains_key(&id) {
-            match chat::open(&id, &label, self.socket.clone()).await {
-                Ok(sender) => {
-                    self.groups.insert(id.clone(), sender);
-                }
-                Err(why) => {
-                    self.notice(&format!("could not open a session for {label}: {why}"));
-                    return;
-                }
+        // for this group, and not before. One that ended is opened again,
+        // rather than sent into nowhere.
+        let sender = match self.groups.get(id) {
+            Some(sender) if !sender.is_closed() => sender.clone(),
+            _ => {
+                let sender = chat::open(id, &label, self.socket.clone())
+                    .await
+                    .map_err(|why| format!("could not open a session for {label}: {why}"))?;
+                self.groups.insert(id.clone(), sender.clone());
+                sender
             }
-        }
-
-        if let Some(sender) = self.groups.get(&id)
-            && sender.send(Request::Prompt { text }).is_err()
-        {
-            // The session ended. Forget it, so the next message opens a fresh
-            // one rather than going nowhere.
-            self.groups.remove(&id);
+        };
+        let prompt = Request::Prompt {
+            text: wrap(&label, &who, event),
+            key: Some(format!("colony:{}", event.id.to_hex())),
+            gather: missed,
+        };
+        if deliver(&sender, prompt, PATIENCE).await {
+            Ok(())
+        } else {
+            Err(format!("a message in {label} was not taken"))
         }
     }
 
@@ -403,8 +570,8 @@ impl Session {
         }
     }
 
-    /// A tool asked for something.
-    async fn asked(&mut self, request: Outbound) {
+    /// A tool asked for something. Fails when the connection has gone.
+    async fn asked(&mut self, request: Outbound, outgoing: &mut Outgoing) -> Result<(), String> {
         match request {
             Outbound::Say {
                 group,
@@ -412,13 +579,13 @@ impl Session {
                 mentions,
                 done,
             } => {
-                let seen = self.recent.get(&group).cloned().unwrap_or_default();
-                let built = self.sign(nostr_chat::message(&group, &text, &mentions, &seen));
-                let sent = match built {
-                    Ok(event) => self.relay.publish(event).await,
-                    Err(why) => Err(why),
-                };
-                let _ = done.send(sent);
+                let seen = self.recent.get(&group).map_or(&[][..], Vec::as_slice);
+                let kept = outgoing.keep(&group, &text, &mentions, seen);
+                // Sent before the tool is told, so that it starts to wait for
+                // the relay when there is something to wait for.
+                let sent = outgoing.send(&self.relay).await;
+                let _ = done.send(kept);
+                sent?;
             }
 
             Outbound::Read { filter, done } => {
@@ -447,6 +614,7 @@ impl Session {
                 }
             }
         }
+        Ok(())
     }
 
     /// A short-lived subscription has said everything it is going to.

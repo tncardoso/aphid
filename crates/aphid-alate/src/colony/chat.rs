@@ -9,9 +9,10 @@
 //! Almost nothing comes back out. Per the rule that only `colony_send` posts,
 //! [`Frame::Text`] is **dropped**: the agent's prose goes to
 //! `aphid alate attach`, where a person can read it, and reaches the colony
-//! only if the model decided to say it. [`Frame::Confirm`] is left alone, so a
-//! terminal or the five-minute timeout answers it — an agent must not be able
-//! to grant itself permission by being the only one listening.
+//! only if the model decided to say it. A permission question never comes here,
+//! and an answer from here is not heard: the question waits for a terminal, and
+//! an agent must not be able to grant itself permission by being the only one
+//! listening.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -19,8 +20,9 @@ use std::path::PathBuf;
 use aphid_nostr::GroupId;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::gateway::Client;
-use crate::gateway::wire::{Envelope, Frame, Request};
+use crate::gateway::wire::{Envelope, Frame};
+use crate::gateway::{Ask, Client, Unaccepted};
+use crate::store::COLONY;
 
 /// Attach a connection for `group` and start serving it.
 ///
@@ -31,10 +33,11 @@ pub(super) async fn open(
     group: &GroupId,
     label: &str,
     socket: PathBuf,
-) -> std::io::Result<UnboundedSender<Request>> {
+) -> std::io::Result<UnboundedSender<Ask>> {
     // Named, so `/sessions` says `colony: #general` and a person can see where
-    // each conversation is being had.
-    let client = Client::connect_as(&socket, Some(&format!("colony: {label}"))).await?;
+    // each conversation is being had. Durable, so that what woke the agent
+    // here is still done when the connection to the colony goes.
+    let client = Client::connect_durable(&socket, &format!("{COLONY}{label}"), false).await?;
     tracing::info!(group = %group, "colony: group attached");
 
     let (sender, requests) = mpsc::unbounded_channel();
@@ -43,6 +46,7 @@ pub(super) async fn open(
             group: group.clone(),
             session: None,
             waiting: VecDeque::new(),
+            unaccepted: Unaccepted::default(),
         },
         client,
         requests,
@@ -62,20 +66,23 @@ struct Chat {
     /// prompt sent in the same breath as the attach carries no session and is
     /// dropped. Held here, it is asked once there is somewhere to ask it of.
     /// The same reason [`crate::telegram::chat`] holds one.
-    waiting: VecDeque<Request>,
+    waiting: VecDeque<Ask>,
+    /// What went down the socket and is not on the daemon's disk yet.
+    unaccepted: Unaccepted,
 }
 
 /// One group, until the daemon hangs up or the bridge stops.
-async fn serve(mut chat: Chat, mut client: Client, mut requests: UnboundedReceiver<Request>) {
+async fn serve(mut chat: Chat, mut client: Client, mut requests: UnboundedReceiver<Ask>) {
     loop {
         tokio::select! {
             request = requests.recv() => match request {
                 None => break,
-                Some(request) => {
+                Some(ask) => {
                     if chat.session.is_none() {
-                        chat.waiting.push_back(request);
+                        chat.waiting.push_back(ask);
                         continue;
                     }
+                    let request = chat.unaccepted.sent(ask);
                     if client.send(&request).await.is_err() {
                         break;
                     }
@@ -102,10 +109,12 @@ impl Chat {
             // Anything said before now has somewhere to go.
             Frame::Hello { .. } => {
                 self.session.clone_from(&envelope.session);
-                while let Some(request) = self.waiting.pop_front() {
+                while let Some(ask) = self.waiting.pop_front() {
+                    let request = self.unaccepted.sent(ask);
                     client.send(&request).await?;
                 }
             }
+            Frame::Accepted { key } => self.unaccepted.accepted(key),
             // The session ended, so what is said next opens a fresh one.
             Frame::SessionClosed { .. } if envelope.session == self.session => {
                 self.session = None;

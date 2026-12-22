@@ -3,32 +3,31 @@
 //! This is the part of the bridge that does not happen in the poll loop.
 //! Fetching a file and reading it take seconds, and the loop is what serves
 //! every chat: doing it there would stop the bot — no other conversation, no
-//! `/cancel`, no permission button — for as long as it took. So the loop reads
-//! the update, finds the recording in it, and starts one of these.
+//! `/cancel`, no permission button — for as long as it took. So the loop finds
+//! the recording in the update and tells the daemon, the daemon asks the chat
+//! for the words with [`Frame::Recording`], and the chat starts one of these.
 //!
-//! The wire gains nothing from any of this. What goes down the socket at the
-//! end is the [`Request::Prompt`] a typed message would have been, and the
-//! daemon never learns that a telephone was involved.
+//! That way round, the recording is on the daemon's disk before anybody reads
+//! it, and one that was being read when the alate stopped is read again.
 //!
 //! # What is given up
 //!
 //! Order. A task is loose, so a recording followed by a typed line can reach
 //! the agent the other way round, and two recordings can change places if the
 //! second is shorter. A `/cancel` sent while one is being read does not stop
-//! it either — it is not a run yet — so the prompt arrives after, and the next
+//! it either — it is not a run yet — so the words arrive after, and the next
 //! `/cancel` is the one that stops it.
+//!
+//! [`Frame::Recording`]: crate::gateway::wire::Frame::Recording
 
 use serde_json::Value;
 
+use super::Shared;
+#[cfg(feature = "voice")]
+use super::{LIMIT, chunks};
+use crate::gateway::wire::Heard;
 #[cfg(feature = "voice")]
 use serde_json::json;
-#[cfg(feature = "voice")]
-use tokio::sync::mpsc::UnboundedSender;
-
-#[cfg(feature = "voice")]
-use super::{LIMIT, Shared, chunks};
-#[cfg(feature = "voice")]
-use crate::gateway::wire::Request;
 
 /// The largest file `getFile` will hand over, which is Telegram's limit and
 /// not this one.
@@ -61,66 +60,47 @@ pub(super) fn recording(message: &Value) -> Option<String> {
     Some(document.get("file_id")?.as_str()?.to_owned())
 }
 
-/// Read `file` and give the words to `sender`, which is the chat's connection.
+/// The words in `file`.
 ///
 /// Runs until it is done. Every way it can fail ends in a sentence in the chat
 /// and a line in the log, and none of them stops the bridge.
+pub(super) async fn read(chat: i64, file: &str, shared: &Shared) -> Heard {
+    match words(chat, file, shared).await {
+        Ok(text) => Heard::Text(text),
+        Err(why) => {
+            tracing::warn!(chat, %why, "telegram: recording not read");
+            super::say(shared, chat, &why).await;
+            Heard::Error(why)
+        }
+    }
+}
+
+/// A recording from before the alate was started without ears.
+#[cfg(not(feature = "voice"))]
+async fn words(_chat: i64, _file: &str, _shared: &Shared) -> Result<String, String> {
+    Err(DEAF.to_owned())
+}
+
 #[cfg(feature = "voice")]
-pub(super) async fn read(
-    chat: i64,
-    file: String,
-    shared: Shared,
-    sender: UnboundedSender<Request>,
-) {
-    let Some(voice) = shared.voice.clone() else {
-        return;
-    };
+async fn words(chat: i64, file: &str, shared: &Shared) -> Result<String, String> {
+    let voice = shared.voice.clone().ok_or(DEAF)?;
 
     // Before anything is fetched: a model that is still coming down should not
     // cost the chat a download as well as a wait.
     if let Some(why) = voice.not_yet() {
-        say(&shared, chat, &why).await;
-        return;
+        return Err(why);
     }
 
-    typing(&shared, chat).await;
-
-    let bytes = match fetch(&shared, &file).await {
-        Ok(bytes) => bytes,
-        Err(why) => {
-            tracing::warn!(chat, %why, "telegram: recording not fetched");
-            say(&shared, chat, &why).await;
-            return;
-        }
-    };
-
-    typing(&shared, chat).await;
+    typing(shared, chat).await;
+    let bytes = fetch(shared, file).await?;
+    typing(shared, chat).await;
 
     // Trimmed here, and not left to the transcriber: whether a recording has
     // words in it is this end's question, and an answer of blanks is an answer
     // of nothing whichever transcriber gave it.
-    let text = match voice
-        .transcribe(bytes)
-        .await
-        .map(|text| text.trim().to_owned())
-    {
-        Ok(text) => text,
-        Err(why) => {
-            tracing::warn!(chat, %why, "telegram: recording not read");
-            say(&shared, chat, &why).await;
-            return;
-        }
-    };
-
+    let text = voice.transcribe(bytes).await?.trim().to_owned();
     if text.is_empty() {
-        tracing::info!(chat, "telegram: recording had no speech in it");
-        say(
-            &shared,
-            chat,
-            "I could not make out anything in that recording",
-        )
-        .await;
-        return;
+        return Err("I could not make out anything in that recording".to_owned());
     }
 
     tracing::info!(chat, length = text.len(), "telegram: recording read");
@@ -129,13 +109,16 @@ pub(super) async fn read(
     // often enough that a chat has to be able to see the sentence the agent
     // was actually given.
     for piece in chunks(&format!("🎤 {text}"), LIMIT) {
-        say(&shared, chat, piece).await;
+        super::say(shared, chat, piece).await;
     }
 
     // Never through `command()`. Speech is speech: "/new" said out loud is far
     // too easy to mishear for it to throw a conversation away.
-    let _ = sender.send(Request::Prompt { text });
+    Ok(text)
 }
+
+/// Why a recording that was accepted is not read after all.
+const DEAF: &str = "This alate does not listen to recordings any more";
 
 #[cfg(feature = "voice")]
 /// Ask Telegram where the file is, and then get it.
@@ -143,7 +126,8 @@ async fn fetch(shared: &Shared, file: &str) -> Result<Vec<u8>, String> {
     let found = shared
         .api
         .call("getFile", json!({ "file_id": file }))
-        .await?;
+        .await
+        .map_err(|error| error.to_string())?;
 
     if let Some(size) = found.get("file_size").and_then(Value::as_u64)
         && size > CEILING
@@ -173,15 +157,6 @@ async fn typing(shared: &Shared, chat: i64) {
             "sendChatAction",
             json!({ "chat_id": chat, "action": "typing" }),
         )
-        .await;
-}
-
-#[cfg(feature = "voice")]
-/// One message to a chat.
-async fn say(shared: &Shared, chat: i64, text: &str) {
-    let _ = shared
-        .api
-        .call("sendMessage", json!({ "chat_id": chat, "text": text }))
         .await;
 }
 

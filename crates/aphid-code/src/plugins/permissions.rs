@@ -37,6 +37,19 @@ pub enum Decision {
     Deny,
 }
 
+/// One call that needs an answer, with all that it takes to run it later.
+#[derive(Copy, Clone, Debug)]
+pub struct Call<'a> {
+    /// The conversation it was made in, when the gate knows one.
+    pub scope: Option<&'a str>,
+    pub id: &'a str,
+    pub tool: &'a str,
+    /// The arguments as the tool would get them.
+    pub arguments: &'a str,
+    pub summary: &'a str,
+    pub risk: Risk,
+}
+
 /// Asks the user.
 ///
 /// Called from the agent's task, synchronously, and expected to block until
@@ -44,6 +57,19 @@ pub enum Decision {
 /// [`Decision::Deny`] rather than guess.
 pub trait Confirmer: Send + Sync + 'static {
     fn confirm(&self, tool: &str, summary: &str, risk: Risk) -> Decision;
+
+    /// Ask about a call that the gate holds back.
+    ///
+    /// What the gate asks. It is [`confirm`](Self::confirm), unless whoever
+    /// answers has a third thing to say: `Err` holds the call back for a reason
+    /// that is not a refusal, such as an answer that is still to come.
+    ///
+    /// # Errors
+    ///
+    /// Never, unless an implementation says so.
+    fn consider(&self, call: &Call<'_>) -> Result<Decision, Blocked> {
+        Ok(self.confirm(call.tool, call.summary, call.risk))
+    }
 }
 
 /// Refuses everything it is asked about. What headless mode uses: there is no
@@ -81,29 +107,23 @@ impl Permissions {
         }
     }
 
-    /// Put the question, without stranding the runtime while it waits.
-    ///
-    /// [`Confirmer::confirm`] blocks until somebody answers, and it is called
-    /// from inside the agent's task. A worker thread that blocks keeps whatever
-    /// else was queued on it, and what was queued on it is the very work that
-    /// carries the question out — the frames a terminal or a chat has to
-    /// receive before anybody can answer. So the question would wait on its own
-    /// answer until the timeout.
-    ///
-    /// [`block_in_place`] hands that work to another thread before blocking,
-    /// which is the whole of the fix. It is only allowed on a multi-threaded
-    /// runtime, so a current-thread one — a test, a headless run — blocks in
-    /// place as before; there is no other worker for it to strand.
-    ///
-    /// [`block_in_place`]: tokio::task::block_in_place
     /// Whether this call needs refusing, asking the user if it has to.
     ///
     /// `None` means it may run: either nothing about it is worth a question, or
     /// the user has already said yes to exactly this.
     #[must_use]
-    pub fn verdict(&self, tool: &str, arguments: &str) -> Option<Blocked> {
-        let (risk, summary) = assess(tool, arguments)?;
-        self.verdict_with(self.confirmer.as_ref(), tool, &summary, risk)
+    pub fn verdict(&self, scope: &Scope, request: &ToolRequest) -> Option<Blocked> {
+        let (risk, summary) = assess(&request.name, &request.arguments)?;
+        self.decide(&request.name, &summary, risk, || {
+            self.confirmer.consider(&Call {
+                scope: scope.as_deref(),
+                id: &request.id,
+                tool: &request.name,
+                arguments: &request.arguments,
+                summary: &summary,
+                risk,
+            })
+        })
     }
 
     /// Apply this policy to a precomputed summary and a caller-selected
@@ -116,6 +136,18 @@ impl Permissions {
         tool: &str,
         summary: &str,
         risk: Risk,
+    ) -> Option<Blocked> {
+        self.decide(tool, summary, risk, || {
+            Ok(confirmer.confirm(tool, summary, risk))
+        })
+    }
+
+    fn decide(
+        &self,
+        tool: &str,
+        summary: &str,
+        risk: Risk,
+        ask: impl FnOnce() -> Result<Decision, Blocked>,
     ) -> Option<Blocked> {
         if risk == Risk::Read {
             return None;
@@ -130,7 +162,11 @@ impl Permissions {
             return None;
         }
 
-        match self.ask_with(confirmer, tool, summary, risk) {
+        let decision = match waiting(ask) {
+            Ok(decision) => decision,
+            Err(blocked) => return Some(blocked),
+        };
+        match decision {
             Decision::Allow => None,
             Decision::AllowAlways => {
                 if let Ok(mut remembered) = self.remembered.lock() {
@@ -148,21 +184,29 @@ impl Permissions {
             ),
         }
     }
+}
 
-    fn ask_with(
-        &self,
-        confirmer: &dyn Confirmer,
-        tool: &str,
-        summary: &str,
-        risk: Risk,
-    ) -> Decision {
-        let multi = tokio::runtime::Handle::try_current()
-            .is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread);
-        if multi {
-            tokio::task::block_in_place(|| confirmer.confirm(tool, summary, risk))
-        } else {
-            confirmer.confirm(tool, summary, risk)
-        }
+/// Put the question, without stranding the runtime while it waits.
+///
+/// [`Confirmer::confirm`] blocks until somebody answers, and it is called from
+/// inside the agent's task. A worker thread that blocks keeps whatever else was
+/// queued on it, and what was queued on it is the very work that carries the
+/// question out — the frames a terminal or a chat has to receive before anybody
+/// can answer. So the question would wait on its own answer until the timeout.
+///
+/// [`block_in_place`] hands that work to another thread before blocking, which
+/// is the whole of the fix. It is only allowed on a multi-threaded runtime, so a
+/// current-thread one — a test, a headless run — blocks in place as before;
+/// there is no other worker for it to strand.
+///
+/// [`block_in_place`]: tokio::task::block_in_place
+fn waiting<T>(ask: impl FnOnce() -> T) -> T {
+    let multi = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if multi {
+        tokio::task::block_in_place(ask)
+    } else {
+        ask()
     }
 }
 
@@ -196,6 +240,7 @@ impl Component for PermissionGate {
     fn apply(&self, ctx: &Context) -> Result<(), String> {
         let owner = ctx.uid();
         let permissions = Arc::clone(&self.permissions);
+        let scope = self.scope.clone();
 
         self.bus
             .on_scoped::<ToolRequest>(self.scope.clone(), owner, move |request| {
@@ -205,7 +250,7 @@ impl Component for PermissionGate {
                 if request.is_blocked() {
                     return;
                 }
-                if let Some(blocked) = permissions.verdict(&request.name, &request.arguments) {
+                if let Some(blocked) = permissions.verdict(&scope, request) {
                     request.refuse(blocked);
                 }
             });

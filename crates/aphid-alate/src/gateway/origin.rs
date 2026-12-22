@@ -39,6 +39,16 @@ impl Origin {
             label: label.into(),
         }
     }
+
+    /// The name of the client this conversation is with, which finds it again
+    /// however often it goes and comes back.
+    ///
+    /// None for a terminal that gave no name, and for the resident session,
+    /// which is with nobody.
+    #[must_use]
+    pub fn channel(&self) -> Option<&str> {
+        (nameable(&self.label) && self.label != "resident").then_some(self.label.as_str())
+    }
 }
 
 /// A label that names one conversation and not a kind of conversation.

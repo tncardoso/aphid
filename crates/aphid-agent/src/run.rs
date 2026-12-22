@@ -124,6 +124,73 @@ impl Agent {
         self.run(start).await
     }
 
+    /// Run one tool call that somebody agreed to after the turn that made it
+    /// was over.
+    ///
+    /// It goes past the listeners of any other call, and each can refuse it.
+    /// `arguments` are what was agreed to, so a listener that changes them has
+    /// made another call of it, and that one does not run either.
+    ///
+    /// Nothing is added to the transcript.
+    ///
+    /// # Errors
+    ///
+    /// Says why the call did not run.
+    pub async fn call(
+        &self,
+        id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Result<ToolOutcome, Blocked> {
+        self.ready().await;
+        let mut call = PendingCall {
+            id,
+            name,
+            arguments: Cow::Borrowed(arguments),
+            handler: self.tools.get_for(self.scope.as_deref(), name),
+            blocked: None,
+        };
+        let changed = || Blocked::new("a plugin changed its arguments after somebody agreed to it");
+
+        let rewritten = self.bus.has_listeners::<events::ToolArguments>()
+            && self
+                .bus
+                .waterfall::<events::ToolArguments>(arguments.to_owned(), &|args| args)
+                != arguments;
+        if rewritten {
+            return Err(changed());
+        }
+        let mut request = events::ToolRequest {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_owned(),
+            known: call.handler.is_some(),
+            blocked: None,
+        };
+        self.bus.emit_scoped(&self.scope, &mut request);
+        if request.arguments != arguments {
+            request.refuse(changed());
+        }
+        call.blocked = request.blocked;
+
+        // Also when it was refused: whoever saw it begin sees it end.
+        let calls = [call];
+        let (mut results, _) = execute(&self.bus, &self.scope, &calls, &self.tool_cx(), 0).await;
+        let [call] = calls;
+        if let Some(blocked) = call.blocked {
+            return Err(blocked);
+        }
+        let (meta, content) = results.pop().expect("one result for one call");
+        Ok(ToolOutcome {
+            content,
+            details: meta.details,
+            is_error: meta.is_error,
+            usage: meta.usage,
+            added_tool_names: meta.added_tool_names,
+            terminate: false,
+        })
+    }
+
     /// Load anything mounted since the last time through.
     ///
     /// Called before the prompt is drafted, not just before the run: the

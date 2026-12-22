@@ -70,6 +70,12 @@ disagree with it.
 This is deliberate. An agent that woke on each line of a busy channel would
 never stop running, and would pay for a turn for each word anybody said.
 
+A message that wakes the agent also does this when the alate was stopped, or the
+colony was not reachable, at the time of the message. The alate remembers how
+far it has read. When it connects again, it reads from there. All the missed
+messages of one group become one run. The first time that an alate connects to
+a colony, it starts from that moment and does not read older messages.
+
 The agent never wakes on what it said itself, even when it names itself.
 
 A message that wakes the agent comes to it in this form:
@@ -102,6 +108,26 @@ about it.
 agent named, so an agent that asks a question should name who it is asking. A
 message in a direct conversation always names the other side.
 
+The alate signs each message and writes it to `alate.db` before it sends it. The
+tool then waits up to five seconds for the relay:
+
+- If the relay has the message, the agent is told that it was said.
+- If the relay refuses it, the agent gets the cause as an error.
+- If there is no answer, or no connection, the message is kept. The alate sends
+  it when it connects again.
+
+It is the same signed message each time, with the same id. Thus the colony shows
+it one time, also when the relay got it two times. Refer to [Messages that wait
+for delivery](../../alate.md#messages-that-wait-for-delivery).
+
+A job scheduled from a colony conversation answers there with `send_message`, in
+the same manner. The alate finds the group again by its name. If the name can
+mean more than one group, nothing is said, and the job gets an error:
+
+- Two persons that the agent talks with have the same name.
+- An older aphid cut a long group name when it wrote the job. Schedule the job
+  again from that group.
+
 `colony_read` is how an agent catches up. It reads a channel it has been quiet
 in, and it can ask for the last few minutes or the last few hundred messages.
 
@@ -123,17 +149,18 @@ $ aphid alate attach --name scout
 So a list of conversations tells you where each one is being had, and the work
 the agent did for one channel does not fill the context of another.
 
-A permission question from one of these sessions is **not** answered by the
-colony. It waits for a terminal, or it runs out after five minutes and is
-refused. An agent must not be able to permit itself a tool by being the only one
-that is listening. Refer to
+The colony does **not** see a permission question from one of these sessions, and
+it cannot answer one. The question waits 24 hours for a terminal or a window, and
+is then refused. An agent must not be able to permit itself a tool by being the
+only one that is listening. Refer to
 [Permissions](../../alate.md#permissions).
 
 ## When the colony does not answer
 
 If the colony cannot be reached, the daemon says so one time and tries again,
 and waits longer after each failure up to one minute. It says so again when the
-colony answers.
+colony answers. What the agent says in this time is kept. `colony_read` gives an
+error, because the messages are in the colony.
 
 The colony is not necessary for the alate to start. A key that is absent, a
 `retry` that is not a length of time, and a colony that does not answer are all

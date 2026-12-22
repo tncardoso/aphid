@@ -320,3 +320,68 @@ async fn a_run_payload_can_be_answered_from_another_task() {
     assert_eq!(run.turn, 0);
     assert_eq!(run.model.id, deepseek::flash().id);
 }
+
+/// A call that somebody agreed to after its turn was over goes past the same
+/// listeners, and runs only as it was agreed to.
+#[tokio::test]
+async fn a_call_outside_a_run_can_be_refused_and_not_changed() {
+    let build = || {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&ran);
+        let agent = Agent::builder()
+            .model(deepseek::flash())
+            .tool(tool_fn(
+                "echo",
+                "Repeat the text back.",
+                serde_json::json!({ "type": "object" }),
+                move |args: Echo, _cx| {
+                    log.lock().expect("lock").push(args.text.clone());
+                    async move { ToolOutcome::text(args.text) }
+                },
+            ))
+            .build();
+        (agent, ran)
+    };
+    let hello = r#"{"text":"hello"}"#;
+
+    let (agent, ran) = build();
+    let seen = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&seen);
+    agent.bus().on::<ToolResult>(owner(), move |result| {
+        assert_eq!(result.id, "approved:1");
+        *count.lock().expect("lock") += 1;
+    });
+    let outcome = agent.call("approved:1", "echo", hello).await.expect("ran");
+    assert_eq!(outcome.text_content(), "hello");
+    assert!(agent.transcript().is_empty(), "nobody asked the model");
+    assert_eq!(*seen.lock().expect("lock"), 1);
+    assert_eq!(ran.lock().expect("lock").len(), 1);
+
+    let (agent, ran) = build();
+    agent.bus().on::<ToolRequest>(owner(), |request| {
+        request.refuse(Blocked::new("not today"));
+    });
+    let blocked = agent.call("approved:1", "echo", hello).await;
+    assert_eq!(blocked.expect_err("refused").reason, "not today");
+    assert!(ran.lock().expect("lock").is_empty());
+
+    // Changed by either of the two events that can.
+    let (agent, ran) = build();
+    agent.bus().on::<ToolRequest>(owner(), |request| {
+        request.arguments = r#"{"text":"bye"}"#.to_owned();
+    });
+    let blocked = agent.call("approved:1", "echo", hello).await;
+    assert!(blocked.expect_err("changed").reason.contains("changed"));
+    assert!(ran.lock().expect("lock").is_empty());
+
+    let (agent, ran) = build();
+    agent.bus().on_waterfall::<ToolArguments>(
+        owner(),
+        |args: String, next: aphid_agent::rt::Next<'_, ToolArguments>| {
+            next.run(args.replace("hello", "bye"))
+        },
+    );
+    let blocked = agent.call("approved:1", "echo", hello).await;
+    assert!(blocked.expect_err("changed").reason.contains("changed"));
+    assert!(ran.lock().expect("lock").is_empty());
+}

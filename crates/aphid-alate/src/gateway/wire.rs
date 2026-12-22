@@ -12,6 +12,7 @@
 
 use aphid_code::plugins::permissions::{Decision, Risk as PermissionRisk};
 use aphid_core::{Json, StopReason, Usage};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// What a client asks of the daemon.
@@ -41,19 +42,67 @@ pub enum Request {
         /// clients written before attachments remain compatible.
         #[serde(default, skip_serializing_if = "is_false")]
         attachments: bool,
+        /// This client comes back under the same `channel` after a restart, so
+        /// what it asked for must not end with its connection. A session with
+        /// work left in it is kept, and given to the next durable client of
+        /// that name. It means nothing without a `channel`.
+        ///
+        /// It is also a promise to answer each [`Frame::Deliver`]. What the
+        /// agent says to such a client is kept until the client has it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        durable: bool,
     },
     /// Say this to the agent, as though it had been typed.
-    Prompt { text: String },
+    Prompt {
+        text: String,
+        /// What makes this prompt itself and no other. The daemon answers with
+        /// [`Frame::Accepted`] once the prompt is on the disk, and a second
+        /// prompt with the same key does nothing but get the same answer. So a
+        /// client that saw no answer can say it again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        /// More like this is on its way. The daemon waits a moment before it
+        /// starts, so that what comes next joins the same run.
+        #[serde(default, skip_serializing_if = "is_false")]
+        gather: bool,
+    },
+    /// Somebody sent a recording, which this client can turn into words when
+    /// the daemon asks it to with [`Frame::Recording`]. `file` is whatever the
+    /// client needs to find the recording again. Answered with
+    /// [`Frame::Accepted`].
+    Recording { key: String, file: String },
+    /// The answer to a [`Frame::Recording`].
+    RecordingResult {
+        key: String,
+        #[serde(flatten)]
+        heard: Heard,
+    },
     /// Stop the run in flight.
     Cancel,
-    /// The answer to a [`Frame::Confirm`]. The first answer for an id wins;
-    /// later ones find nothing waiting and are dropped.
+    /// The answer to a [`Frame::Confirm`], or to a [`Frame::Deliver`] that holds
+    /// a question. The first answer for an id wins. Whoever gives a later one is
+    /// told so in a [`Frame::Notice`]. One from a colony is not heard.
     Answer { id: u64, decision: Answer },
     /// The result of one [`Frame::Attachment`] the daemon sent to this client.
     AttachmentResult {
         id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// What became of a [`Frame::Deliver`].
+    ///
+    /// Without an `error`, whoever this client speaks to has the message. With
+    /// one, the daemon tries again later, unless `permanent` says that there is
+    /// no use in it.
+    Delivered {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        permanent: bool,
+        /// How many seconds to wait at least, when the service said so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after: Option<u64>,
     },
     /// Watch this session instead. It is replayed from the beginning, whether
     /// it is running or long finished on disk, and then followed live.
@@ -77,8 +126,39 @@ pub enum Request {
     New,
 }
 
+impl Request {
+    /// A prompt somebody typed, with nobody waiting to hear that it is safe.
+    #[must_use]
+    pub fn prompt(text: impl Into<String>) -> Self {
+        Self::Prompt {
+            text: text.into(),
+            key: None,
+            gather: false,
+        }
+    }
+
+    /// A message that arrived.
+    #[must_use]
+    pub fn delivered(key: impl Into<String>) -> Self {
+        Self::Delivered {
+            key: key.into(),
+            error: None,
+            permanent: false,
+            retry_after: None,
+        }
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+/// What came of reading a recording: the words in it, or why there are none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Heard {
+    Text(String),
+    Error(String),
 }
 
 /// What a client said about a tool that asked permission.
@@ -304,10 +384,40 @@ pub enum Frame {
         from: String,
         text: String,
     },
+    /// Something this client must bring to whoever it speaks to, and answer
+    /// with [`Request::Delivered`]. Sent to a durable client alone, one at a
+    /// time and in order, and sent again until it is answered. `from` names
+    /// the session that spoke, when it is not the client's own.
+    ///
+    /// The same text was in [`Frame::Text`] as it streamed. That one is to
+    /// look at, and can be missed. This one is the message.
+    Deliver {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        text: String,
+        /// There is a question in it, to be put with its answers. The person
+        /// must see all of it before they can give one. `text` says the same,
+        /// for a client that does not know this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<Question>,
+    },
     /// A prompt went to the agent, from a client or from a plugin. Echoed to
     /// everybody watching that session, so two terminals on one session agree.
     Prompt {
         text: String,
+    },
+    /// The prompt or the recording with this key is on the disk, and a crash
+    /// does not lose it. Sent to the connection that said it.
+    Accepted {
+        key: String,
+    },
+    /// Turn this recording into words, and answer with
+    /// [`Request::RecordingResult`]. Sent to the client that brought it, and
+    /// again when that client comes back and nobody has read it.
+    Recording {
+        key: String,
+        file: String,
     },
     /// The alate woke on its own, and the line it woke to.
     ///
@@ -319,14 +429,39 @@ pub enum Frame {
         at: String,
         note: String,
     },
-    /// A tool is waiting for an answer. Sent to every client; the first
-    /// [`Request::Answer`] decides.
+    /// A tool needs an answer. Sent to every client but a colony; the first
+    /// [`Request::Answer`] decides. Sent again when the tool stops waiting, with
+    /// `until`, and to a terminal that attaches while the question is open.
     Confirm {
         id: u64,
         tool: String,
+        /// Everything the tool would do, and so it can be long.
         summary: String,
         risk: Risk,
+        /// The client whose conversation asks. Absent when that is a terminal's,
+        /// or nobody's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        /// The call was told that it did not run. It runs after all when
+        /// somebody allows it before this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<DateTime<Utc>>,
     },
+    /// The question with this id is over: answered, expired or withdrawn. A
+    /// client that shows it stops.
+    Settled {
+        id: u64,
+    },
+}
+
+/// A question that waits for its answer in a chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub id: u64,
+    pub tool: String,
+    pub summary: String,
+    pub risk: Risk,
+    pub until: DateTime<Utc>,
 }
 
 impl Frame {
@@ -342,7 +477,11 @@ impl Frame {
         !matches!(
             self,
             Frame::Confirm { .. }
+                | Frame::Settled { .. }
                 | Frame::Attachment { .. }
+                | Frame::Deliver { .. }
+                | Frame::Accepted { .. }
+                | Frame::Recording { .. }
                 | Frame::Hello { .. }
                 | Frame::Sessions { .. }
                 | Frame::HistoryStart { .. }

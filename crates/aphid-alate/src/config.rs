@@ -163,9 +163,9 @@ impl Thinking {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Permissions {
-    /// Ask whoever is attached. With nobody attached there is nobody to ask, so
-    /// the call is refused — an unattended alate must not be able to talk
-    /// itself into anything.
+    /// Ask whoever is attached. When nobody answers the call does not run, and
+    /// the question is kept until a person answers it or a day has passed — an
+    /// unattended alate must not be able to talk itself into anything.
     #[default]
     Ask,
     Allow,

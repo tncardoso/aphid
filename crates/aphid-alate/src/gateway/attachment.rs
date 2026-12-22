@@ -1,7 +1,7 @@
 //! The per-session tool that sends a file through an attachment-capable gateway.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use aphid_agent::Toolbox;
 use aphid_agent::rt::{Component, Composition, Context};
@@ -12,16 +12,59 @@ use base64::Engine;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::server::AttachmentSender;
+use super::server::{AttachmentSender, Publisher};
 
 pub const NAME: &str = "send_attachment";
+
+/// The connection a session belongs to now, if there is one.
+///
+/// Shared between the session and the tools that speak to its client. A
+/// session can outlive its connection and be given to the next one, so
+/// whoever needs the connection asks for it when it is needed.
+#[derive(Clone, Debug, Default)]
+pub struct Owner(Arc<Mutex<Option<u64>>>);
+
+impl Owner {
+    #[must_use]
+    pub fn new(connection: Option<u64>) -> Self {
+        Self(Arc::new(Mutex::new(connection)))
+    }
+
+    #[must_use]
+    pub fn get(&self) -> Option<u64> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set(&self, connection: Option<u64>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = connection;
+    }
+}
+
+/// The way to the client of a session, looked up each time.
+#[derive(Clone)]
+pub struct Outlet {
+    publisher: Publisher,
+    owner: Owner,
+}
+
+impl Outlet {
+    #[must_use]
+    pub fn new(publisher: Publisher, owner: Owner) -> Self {
+        Self { publisher, owner }
+    }
+
+    /// The client that would get a file now.
+    fn sender(&self) -> Option<AttachmentSender> {
+        self.publisher.attachment_sender(self.owner.get()?)
+    }
+}
 
 /// Installs the attachment tool only for one gateway session.
 pub struct AttachmentComponent {
     workspace: Workspace,
     session: String,
     destination: String,
-    sender: AttachmentSender,
+    outlet: Outlet,
     permissions: Arc<Permissions>,
     limit: u64,
     tools: Arc<Toolbox>,
@@ -33,7 +76,7 @@ impl AttachmentComponent {
         workspace: Workspace,
         session: String,
         destination: String,
-        sender: AttachmentSender,
+        outlet: Outlet,
         permissions: Arc<Permissions>,
         limit: u64,
         composition: &Composition,
@@ -42,7 +85,7 @@ impl AttachmentComponent {
             workspace,
             session,
             destination,
-            sender,
+            outlet,
             permissions,
             limit,
             tools: Arc::clone(&composition.tools),
@@ -63,7 +106,7 @@ impl Component for AttachmentComponent {
                 self.workspace.clone(),
                 self.session.clone(),
                 self.destination.clone(),
-                self.sender.clone(),
+                self.outlet.clone(),
                 self.permissions.clone(),
                 self.limit,
             )),
@@ -91,7 +134,7 @@ pub fn tool(
     workspace: Workspace,
     session: String,
     destination: String,
-    sender: AttachmentSender,
+    outlet: Outlet,
     permissions: Arc<Permissions>,
     limit: u64,
 ) -> impl aphid_agent::ToolHandler {
@@ -113,9 +156,15 @@ pub fn tool(
                 session: session.clone(),
                 destination: destination.clone(),
             };
-            let sender = sender.clone();
+            let sender = outlet.sender();
             let permissions = permissions.clone();
             async move {
+                let Some(sender) = sender else {
+                    return ToolOutcome::error(format!(
+                        "{} is not connected now, so there is nowhere to send a file",
+                        target.destination
+                    ));
+                };
                 send(
                     &workspace,
                     &target,

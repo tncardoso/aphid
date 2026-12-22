@@ -12,14 +12,19 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aphid_alate::colony::{self, Bridge, Colony, Outbound, Relay, RelayFn};
+use aphid_agent::{ToolCall, ToolCx, ToolHandler, ToolOutcome};
+use aphid_alate::colony::{self, Bridge, Colony, Outbound, Relay, RelayFn, send_tool};
 use aphid_alate::config::Colony as Config;
+use aphid_alate::gateway::message::{self, Route};
+use aphid_alate::gateway::origin::Origin;
 use aphid_alate::gateway::wire::{Envelope, Frame, Request};
 use aphid_alate::gateway::{Event, Server};
+use aphid_alate::store::{MessageKey, MessageState, Store};
 use aphid_nostr::nostr::event::{Event as Note, EventBuilder, FinalizeEvent, Kind, Tag};
 use aphid_nostr::nostr::filter::Filter;
 use aphid_nostr::nostr::key::Keys;
 use aphid_nostr::nostr::message::{RelayMessage, SubscriptionId};
+use aphid_nostr::nostr::types::Timestamp;
 use aphid_nostr::{GroupId, chat, direct_id};
 use common::Temp;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -137,6 +142,7 @@ struct Colonised {
     running: tokio::task::JoinHandle<()>,
     me: Keys,
     relay: Keys,
+    store: Arc<Store>,
 }
 
 impl Drop for Colonised {
@@ -146,14 +152,19 @@ impl Drop for Colonised {
 }
 
 fn start(temp: &Temp, channels: &[&str]) -> Colonised {
-    let me = Keys::generate();
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    start_from(temp, channels, store, Keys::generate())
+}
+
+/// The same, with what an alate before this one wrote down.
+fn start_from(temp: &Temp, channels: &[&str], store: Arc<Store>, me: Keys) -> Colonised {
     let relay = Keys::generate();
     let (api, feed) = Fake::new();
     let socket = temp.path("gateway.sock");
     let (server, events) = Server::bind(&socket, None).expect("bind");
 
     let (outbound, receiver) = unbounded_channel();
-    let colony = Arc::new(Colony::new(outbound, me.public_key()));
+    let colony = Arc::new(Colony::new(outbound, me.public_key(), store.clone()));
 
     let handed = api.clone();
     let connect: colony::Connect = Arc::new(move || {
@@ -173,6 +184,7 @@ fn start(temp: &Temp, channels: &[&str]) -> Colonised {
         notices: server.publisher(),
         colony: colony.clone(),
         outbound: receiver,
+        store: store.clone(),
     });
 
     Colonised {
@@ -184,6 +196,7 @@ fn start(temp: &Temp, channels: &[&str]) -> Colonised {
         running,
         me,
         relay,
+        store,
     }
 }
 
@@ -248,14 +261,60 @@ impl Colonised {
         (connection, None)
     }
 
+    /// What the daemon does once a prompt is on its disk.
+    fn accept(&self, connection: u64, key: Option<String>) {
+        let key = key.expect("the bridge gives every prompt a key");
+        self.server
+            .reply(connection, Envelope::from(SESSION, Frame::Accepted { key }));
+    }
+
+    /// Something said `ago` seconds before now, as the relay stored it.
+    fn stored(
+        &self,
+        who: &Keys,
+        group: &GroupId,
+        text: &str,
+        mentions: &[&Keys],
+        ago: u64,
+    ) -> Note {
+        let mentions: Vec<_> = mentions.iter().map(|keys| keys.public_key()).collect();
+        let event = chat::message(group, text, &mentions, &[])
+            .custom_created_at(Timestamp::from_secs(Timestamp::now().as_secs() - ago))
+            .finalize(who)
+            .expect("signs");
+        self.say(event.clone());
+        event
+    }
+
+    /// The relay has sent everything it had.
+    fn that_is_all(&self) {
+        self.feed
+            .send(RelayMessage::eose(SubscriptionId::new("colony")))
+            .expect("feed");
+    }
+
+    /// How far the bridge has read, once it has read to `at`.
+    async fn read_to(&self, at: u64) {
+        let name = format!("colony:{}", Config::default().relay);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.store.cursor(&name, 0).expect("cursor") != at {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cursor moves within five seconds");
+    }
+
     /// The next prompt the daemon is asked for.
     async fn prompted(&mut self) -> String {
         loop {
             if let Event::Asked {
-                request: Request::Prompt { text },
+                connection,
+                request: Request::Prompt { text, key, .. },
                 ..
             } = self.event().await
             {
+                self.accept(connection, key);
                 return text;
             }
         }
@@ -386,9 +445,13 @@ async fn two_channels_are_two_sessions() {
                 held.greet(connection);
             }
             Event::Asked {
-                request: Request::Prompt { text },
+                connection,
+                request: Request::Prompt { text, key, .. },
                 ..
-            } => prompts.push(text),
+            } => {
+                held.accept(connection, key);
+                prompts.push(text);
+            }
             _ => {}
         }
     }
@@ -541,7 +604,8 @@ async fn a_colony_that_cannot_be_reached_is_a_notice_and_not_a_failure() {
     let (server, mut events) = Server::bind(&socket, None).expect("bind");
     let (outbound, receiver) = unbounded_channel();
     let me = Keys::generate();
-    let colony = Arc::new(Colony::new(outbound, me.public_key()));
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let colony = Arc::new(Colony::new(outbound, me.public_key(), store.clone()));
 
     // A terminal is where a notice goes, so a terminal is what reads it — and
     // it attaches **before** the bridge starts, because a notice published to
@@ -571,6 +635,7 @@ async fn a_colony_that_cannot_be_reached_is_a_notice_and_not_a_failure() {
         notices: server.publisher(),
         colony,
         outbound: receiver,
+        store,
     });
 
     let notice = tokio::time::timeout(Duration::from_secs(5), async {
@@ -594,4 +659,423 @@ async fn a_colony_that_cannot_be_reached_is_a_notice_and_not_a_failure() {
     // And the bridge is still going, waiting to dial again.
     assert!(!running.is_finished());
     running.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_start_of_all_asks_for_nothing_old() {
+    let temp = Temp::new("colony-first");
+    let before = Timestamp::now();
+    let held = start(&temp, &["general"]);
+    let filters = held.api.subscription("colony").await;
+    assert!(filters[3].since.expect("a since") >= before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_from_while_nobody_listened_wakes_the_agent() {
+    let temp = Temp::new("colony-missed");
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let name = format!("colony:{}", Config::default().relay);
+    let asleep = Timestamp::now().as_secs() - 3600;
+    store.advance(&name, asleep).expect("cursor");
+    let mut held = start_from(&temp, &["general"], store, Keys::generate());
+    let general = id("general");
+    let other = Keys::generate();
+    let me = held.me.clone();
+
+    // From where the last alate had read to, and a little before it.
+    let filters = held.api.subscription("colony").await;
+    let since = filters[3].since.expect("a since").as_secs();
+    assert!(since < asleep && since > asleep - 600, "{since} {asleep}");
+
+    // The newest first, which is how a relay sends what it has stored.
+    held.belongs(&general);
+    let second = held.stored(&other, &general, "still red", &[&me], 60);
+    let first = held.stored(&other, &general, "the build is red", &[&me], 120);
+    held.that_is_all();
+
+    let (connection, _) = held.attached().await;
+    for (event, text) in [(&first, "the build is red"), (&second, "still red")] {
+        // Not before it is accepted: an alate that stops here must find both.
+        assert_eq!(held.store.cursor(&name, 0).expect("cursor"), asleep);
+        let Event::Asked {
+            request:
+                Request::Prompt {
+                    text: said,
+                    key,
+                    gather,
+                },
+            ..
+        } = held.event().await
+        else {
+            panic!("a prompt");
+        };
+        assert!(said.contains(text), "the oldest comes first: {said}");
+        assert_eq!(key, Some(format!("colony:{}", event.id.to_hex())));
+        assert!(gather, "more is on its way, and it belongs in one run");
+        held.accept(connection, key);
+    }
+    held.read_to(second.created_at.as_secs()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_was_not_taken_is_not_passed_over() {
+    let temp = Temp::new("colony-refused");
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let name = format!("colony:{}", Config::default().relay);
+    let mut held = start_from(&temp, &["general"], store, Keys::generate());
+    let general = id("general");
+    let other = Keys::generate();
+    let me = held.me.clone();
+
+    held.api.subscription("colony").await;
+    let read = held.store.cursor(&name, 0).expect("cursor");
+    held.belongs(&general);
+    held.that_is_all();
+    held.spoken(&other, &general, "the build is red", &[&me]);
+    let (_, _) = held.attached().await;
+    let Event::Asked { .. } = held.event().await else {
+        panic!("a prompt");
+    };
+
+    // Nobody answers. The bridge dials again, and asks from the same place.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while held
+            .api
+            .published()
+            .iter()
+            .filter(|event| event.kind == Kind::Metadata)
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the bridge dials again");
+    assert_eq!(held.store.cursor(&name, 0).expect("cursor"), read);
+}
+
+// --- what the agent says ---------------------------------------------------
+
+/// Run a tool the way the agent loop would.
+async fn call(tool: &impl ToolHandler, arguments: &str) -> ToolOutcome {
+    let call = ToolCall {
+        id: "call_1",
+        name: "test",
+        arguments,
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tool.execute(call, &ToolCx::default()),
+    )
+    .await
+    .expect("the tool answers")
+}
+
+impl Colonised {
+    /// The relay's answer for an event.
+    fn answer(&self, event: &Note, taken: bool, said: &str) {
+        self.feed
+            .send(RelayMessage::ok(event.id, taken, said.to_owned()))
+            .expect("feed");
+    }
+
+    /// Ask the bridge to say something, and get the key it is kept under.
+    async fn keep(&self, group: &str, text: &str) -> MessageKey {
+        let (done, answer) = tokio::sync::oneshot::channel();
+        self.colony
+            .request(Outbound::Say {
+                group: id(group),
+                text: text.to_owned(),
+                mentions: Vec::new(),
+                done,
+            })
+            .expect("the bridge is there");
+        tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("an answer within five seconds")
+            .expect("the bridge answers")
+            .expect("kept")
+    }
+
+    async fn becomes(&self, key: &MessageKey, wanted: impl Fn(&MessageState) -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = self.store.message(key).expect("read").expect("kept");
+                if wanted(&message.state) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("it changes within five seconds");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tool_hears_what_the_relay_said() {
+    let temp = Temp::new("colony-told");
+    let held = start(&temp, &["general"]);
+    held.api.subscription("colony").await;
+    let tool = send_tool(held.colony.clone());
+
+    let (said, ()) = tokio::join!(call(&tool, r#"{"to":"general","text":"green"}"#), async {
+        let event = held.api.nth(chat::CHAT, 0).await;
+        held.answer(&event, true, "");
+    });
+    assert!(!said.is_error, "{said:?}");
+    assert!(format!("{said:?}").contains("said in general"), "{said:?}");
+
+    let (said, ()) = tokio::join!(call(&tool, r#"{"to":"secret","text":"hi"}"#), async {
+        let event = held.api.nth(chat::CHAT, 1).await;
+        held.answer(&event, false, "restricted: not a member");
+    });
+    assert!(said.is_error, "{said:?}");
+    assert!(format!("{said:?}").contains("not a member"), "{said:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_speaks_in_the_colony_it_was_scheduled_from() {
+    let temp = Temp::new("colony-job");
+    let held = start(&temp, &["general"]);
+    held.api.subscription("colony").await;
+    let route = Route::Colony {
+        colony: held.colony.clone(),
+        group: "#general".to_owned(),
+    };
+    let origin = Origin::new("s-9", "colony: #general");
+    let tool = message::tool("cron: sweep".to_owned(), origin, route);
+    let (said, ()) = tokio::join!(call(&tool, r#"{"text":"Clean."}"#), async {
+        let event = held.api.nth(chat::CHAT, 0).await;
+        assert_eq!(event.content, "Clean.");
+        assert_eq!(chat::group_of(&event), Some("general"));
+        held.answer(&event, true, "");
+    });
+    assert!(!said.is_error, "{said:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_relay_did_not_answer_for_goes_again_as_the_same_event() {
+    let temp = Temp::new("colony-resend");
+    let held = start(&temp, &["general"]);
+    held.api.subscription("colony").await;
+    let key = held.keep("general", "green").await;
+    let first = held.api.nth(chat::CHAT, 0).await;
+    assert_eq!(key, MessageKey::colony(&first.id.to_hex()));
+
+    // The alate goes before the relay answers, and the next one finds it.
+    let (store, me) = (held.store.clone(), held.me.clone());
+    held.running.abort();
+    drop(held);
+    let held = start_from(&temp, &["general"], store, me);
+    let second = held.api.nth(chat::CHAT, 0).await;
+    assert_eq!(second, first);
+    held.answer(&second, true, "duplicate: already have it");
+    held.becomes(&key, |state| *state == MessageState::Sent)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_that_goes_takes_nothing_with_it() {
+    let temp = Temp::new("colony-reconnect");
+    let mut held = start(&temp, &["general"]);
+    held.api.subscription("colony").await;
+    let key = held.keep("general", "green").await;
+    let first = held.api.nth(chat::CHAT, 0).await;
+
+    // The relay hangs up, and does so each time it is dialled again.
+    held.feed = unbounded_channel().0;
+    held.becomes(&key, |state| {
+        matches!(state, MessageState::Pending { attempts: 1, .. })
+    })
+    .await;
+    // Said while there is no connection, which is kept and not refused.
+    held.keep("general", "still green").await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while held
+            .api
+            .published()
+            .iter()
+            .filter(|event| event.id == first.id)
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the bridge sends it again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_hears_things_in_order_and_does_not_wait_for_another() {
+    let temp = Temp::new("colony-order");
+    let held = start(&temp, &["general", "build"]);
+    held.api.subscription("colony").await;
+    held.keep("general", "one").await;
+    held.keep("general", "two").await;
+    held.keep("build", "elsewhere").await;
+
+    let first = held.api.nth(chat::CHAT, 0).await;
+    let second = held.api.nth(chat::CHAT, 1).await;
+    assert_eq!(
+        (first.content.as_str(), second.content.as_str()),
+        ("one", "elsewhere")
+    );
+    held.answer(&first, true, "");
+    assert_eq!(held.api.nth(chat::CHAT, 2).await.content, "two");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_in_trouble_is_asked_again_and_a_refusal_is_final() {
+    let temp = Temp::new("colony-refusals");
+    let held = start(&temp, &["general"]);
+    held.api.subscription("colony").await;
+    let key = held.keep("general", "one").await;
+    let event = held.api.nth(chat::CHAT, 0).await;
+    held.answer(&event, false, "rate-limited: slow down");
+    held.becomes(&key, |state| {
+        matches!(state, MessageState::Pending { attempts: 1, .. })
+    })
+    .await;
+
+    let other = held.keep("build", "two").await;
+    let event = held.api.nth(chat::CHAT, 1).await;
+    held.answer(&event, false, "blocked: not here");
+    held.becomes(
+        &other,
+        |state| matches!(state, MessageState::Failed { reason } if reason.contains("not here")),
+    )
+    .await;
+}
+
+/// NIP-01 answers `true` for an event the relay has already, and not every
+/// relay does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_refuses_a_duplicate_has_the_message() {
+    let temp = Temp::new("colony-duplicate");
+    let held = start(&temp, &["general"]);
+    held.api.subscription("colony").await;
+    let key = held.keep("general", "one").await;
+    let event = held.api.nth(chat::CHAT, 0).await;
+    held.answer(&event, false, "duplicate: already have it");
+    held.becomes(&key, |state| *state == MessageState::Sent)
+        .await;
+}
+
+// --- where a job answers ---------------------------------------------------
+
+impl Colonised {
+    /// The tool of a job that was scheduled in the conversation `label`.
+    fn job_of(&self, label: &str) -> impl ToolHandler + use<> {
+        let route = Route::Colony {
+            colony: self.colony.clone(),
+            group: label.strip_prefix("colony: ").expect("a group").to_owned(),
+        };
+        message::tool("cron: sweep".to_owned(), Origin::new("s-9", label), route)
+    }
+
+    /// Somebody says what they are called.
+    fn named(&self, who: &Keys, name: &str) {
+        let profile = serde_json::json!({ "name": name }).to_string();
+        let event = EventBuilder::new(Kind::Metadata, profile)
+            .finalize(who)
+            .expect("signs");
+        self.say(event);
+    }
+
+    /// Wait until the tools know what the relay said last.
+    async fn knows(&self, is: impl Fn(&colony::Directory) -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !is(&self.colony.directory()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the bridge hears it within five seconds");
+    }
+
+    /// Let a job speak, and have the relay take what it says.
+    async fn told(&self, tool: &impl ToolHandler, index: usize) -> Note {
+        let (said, event) = tokio::join!(call(tool, r#"{"text":"Clean."}"#), async {
+            let event = self.api.nth(chat::CHAT, index).await;
+            self.answer(&event, true, "");
+            event
+        });
+        assert!(!said.is_error, "{said:?}");
+        event
+    }
+
+    /// Let a job speak, and see that nothing leaves.
+    async fn refuses(&self, tool: &impl ToolHandler, why: &str) {
+        let before = self.store.messages().expect("messages").len();
+        let said = call(tool, r#"{"text":"Clean."}"#).await;
+        assert!(said.is_error, "{said:?}");
+        assert!(format!("{said:?}").contains(why), "{said:?}");
+        assert_eq!(self.store.messages().expect("messages").len(), before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_from_a_group_with_a_long_name_answers_in_that_group() {
+    let temp = Temp::new("colony-long");
+    let long = "x".repeat(GroupId::MAX);
+    let mut held = start(&temp, &[&long]);
+    held.api.subscription("colony").await;
+    held.spoken(&Keys::generate(), &id(&long), "hi", &[&held.me]);
+    let (connection, _) = held.attached().await;
+    held.prompted().await;
+    // The name that the daemon writes on a job.
+    let label = held.server.channel(connection).expect("a name");
+
+    let event = held.told(&held.job_of(&label), 0).await;
+    assert_eq!(chat::group_of(&event), Some(long.as_str()));
+}
+
+/// An older aphid cut the name on a job at 32 characters, so a name of that
+/// length can be the beginning of another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_that_can_be_a_cut_one_is_not_taken_for_a_group() {
+    let temp = Temp::new("colony-cut");
+    let held = start(&temp, &["general"]);
+    held.api.subscription("colony").await;
+    let short = "x".repeat(23);
+    let tool = held.job_of(&format!("colony: #{short}"));
+    held.refuses(&tool, "schedule the job again").await;
+
+    // It is a group, and no other one begins like that.
+    held.belongs(&id(&short));
+    held.knows(|directory| directory.groups.contains_key(&id(&short)))
+        .await;
+    let event = held.told(&tool, 0).await;
+    assert_eq!(chat::group_of(&event), Some(short.as_str()));
+
+    let longer = id(&format!("{short}-and-more"));
+    held.belongs(&longer);
+    held.knows(|directory| directory.groups.contains_key(&longer))
+        .await;
+    held.refuses(&tool, "schedule the job again").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_two_people_have_is_not_taken_for_one_of_them() {
+    let temp = Temp::new("colony-namesake");
+    let held = start(&temp, &["general"]);
+    held.api.subscription("colony").await;
+    let (one, two) = (Keys::generate(), Keys::generate());
+    let me = held.me.public_key();
+    let direct = |who: &Keys| direct_id(&me, &who.public_key());
+    held.belongs(&direct(&one));
+    held.named(&one, "thiago");
+    held.knows(|directory| directory.names.len() == 1).await;
+
+    let tool = held.job_of("colony: @thiago");
+    let event = held.told(&tool, 0).await;
+    assert_eq!(chat::group_of(&event), Some(direct(&one).as_str()));
+
+    held.belongs(&direct(&two));
+    held.named(&two, "thiago");
+    held.knows(|directory| directory.names.len() == 2).await;
+    held.refuses(&tool, "more than one").await;
 }

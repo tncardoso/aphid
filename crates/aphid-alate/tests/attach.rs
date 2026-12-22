@@ -76,7 +76,9 @@ fn a_typed_line_becomes_a_prompt_and_nothing_else() {
     assert_eq!(
         type_line(&mut app, "hello"),
         [sent(Request::Prompt {
-            text: "hello".to_owned()
+            text: "hello".to_owned(),
+            key: None,
+            gather: false
         })]
     );
     // Not echoed here: the daemon sends it back to everybody watching, and
@@ -151,6 +153,8 @@ fn a_permission_question_is_answered_by_its_id() {
             tool: "bash".to_owned(),
             summary: "rm -rf build".to_owned(),
             risk: Risk::Destructive,
+            to: None,
+            until: None,
         },
     ));
 
@@ -412,6 +416,8 @@ fn a_permission_question_takes_the_screen_from_the_list() {
             tool: "bash".to_owned(),
             summary: "rm -rf build".to_owned(),
             risk: Risk::Destructive,
+            to: None,
+            until: None,
         },
     ));
 
@@ -556,7 +562,9 @@ fn the_tree_forks_into_a_new_session_and_the_terminal_follows() {
     assert_eq!(
         type_line(&mut app, "next"),
         [sent(Request::Prompt {
-            text: "next".to_owned()
+            text: "next".to_owned(),
+            key: None,
+            gather: false
         })]
     );
 }
@@ -573,7 +581,9 @@ fn a_fork_at_a_prompt_puts_it_back_in_the_box() {
     assert_eq!(
         press(&mut app, KeyCode::Enter),
         [sent(Request::Prompt {
-            text: "edit me".to_owned()
+            text: "edit me".to_owned(),
+            key: None,
+            gather: false
         })]
     );
 }
@@ -588,4 +598,58 @@ fn rename_takes_an_address_and_a_name() {
             text: "the plan".to_owned()
         })]
     );
+}
+
+fn confirm(id: u64, summary: &str) -> Msg {
+    wire(
+        None,
+        Frame::Confirm {
+            id,
+            tool: "bash".to_owned(),
+            summary: summary.to_owned(),
+            risk: Risk::Destructive,
+            to: None,
+            until: None,
+        },
+    )
+}
+
+/// One key answers one question. The same key again must not answer the next.
+#[test]
+fn questions_wait_behind_each_other_and_none_is_answered_unseen() {
+    let mut app = attached();
+    app.update(confirm(1, "rm one"));
+    app.update(confirm(2, "rm two"));
+    app.update(confirm(3, "rm three"));
+    let allow = |id| {
+        sent(Request::Answer {
+            id,
+            decision: Answer::Allow,
+        })
+    };
+    assert_eq!(press(&mut app, KeyCode::Char('y')), [allow(1)]);
+    assert_eq!(press(&mut app, KeyCode::Char('y')), [], "a letter to type");
+    press(&mut app, KeyCode::Backspace);
+
+    // The second is answered elsewhere, so the third is the oldest.
+    app.update(wire(None, Frame::Settled { id: 2 }));
+    type_line(&mut app, "/questions");
+    assert_eq!(press(&mut app, KeyCode::Char('y')), [allow(3)]);
+}
+
+#[test]
+fn a_question_put_aside_lets_the_conversation_go_on() {
+    let mut app = attached();
+    app.update(confirm(1, "rm one"));
+    assert_eq!(press(&mut app, KeyCode::Char('l')), []);
+    assert!(shown(&app, "s1").iter().any(|line| line.contains("rm one")));
+    // Its tool stops waiting meanwhile, and that does not bring it back.
+    app.update(confirm(1, "rm one"));
+    assert_eq!(
+        type_line(&mut app, "hello"),
+        [sent(Request::prompt("hello"))]
+    );
+    type_line(&mut app, "/questions");
+    app.update(wire(None, Frame::Settled { id: 1 }));
+    assert_eq!(press(&mut app, KeyCode::Char('y')), [], "it is gone");
 }

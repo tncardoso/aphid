@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use aphid_core::{Timestamp, Transcript};
+use aphid_core::{Role, Timestamp, Transcript};
 
 use super::format::{self, HeadRecord, Header, LabelRecord, Line, Record};
 use super::tree::Tree;
@@ -141,7 +141,12 @@ impl SessionStore {
             line.push(record.id.clone());
         }
 
-        let file = OpenOptions::new().append(true).open(path)?;
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        // A writer that died in the middle of a line left no line end. The
+        // next message would join the broken line, and be lost with it.
+        if !std::fs::read(path)?.ends_with(b"\n") {
+            file.write_all(b"\n")?;
+        }
         Ok((
             Self {
                 path: path.to_path_buf(),
@@ -424,6 +429,31 @@ impl Contents {
         }
         path.reverse();
         path
+    }
+
+    /// Where the run got to that began at the time `since`, after the message
+    /// `start`. `None` when its prompt was never written.
+    ///
+    /// More than one branch can leave `start`, because a fork is written in the
+    /// same file. The run's own is the one whose prompt came first after it
+    /// began. Its words are no help: a plugin can have changed them.
+    #[must_use]
+    pub fn continued(&self, start: Option<&str>, since: Timestamp) -> Option<String> {
+        let prompt = self.records.iter().find(|record| {
+            if record.role != Role::User || record.ts < since {
+                return false;
+            }
+            // Notes can stand between the two, and nothing else.
+            let after = self
+                .path_to(record.parent.as_deref())
+                .into_iter()
+                .rev()
+                .map(|index| &self.records[index])
+                .find(|record| record.role != Role::System || record.id.as_deref() == start)
+                .and_then(|record| record.id.as_deref());
+            after == start
+        })?;
+        self.newest_leaf_under(prompt.id.as_deref()?)
     }
 
     /// The newest message under `id`, which is a leaf: a message is always

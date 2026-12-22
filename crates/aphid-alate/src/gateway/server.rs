@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use aphid_code::plugins::permissions::{Confirmer, Decision, Risk};
@@ -29,16 +29,14 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
 
 use super::origin::{self, Origin};
-use super::wire::{Envelope, Frame, Request};
+use super::question::{Desk, GatewayConfirmer, Patience};
+use super::wire::{Envelope, Frame, Question, Request};
+use crate::store::COLONY;
 
 /// How many envelopes the fan-out holds for a connection that is behind.
 const CHANNEL: usize = 1024;
 
-/// How long a tool waits for somebody to answer it.
-///
-/// Long, because the answer is a person's, and a person may be making tea.
-/// Finite, because a run that blocks for ever holds its session open and its
-/// tokens spent.
+/// How long a client has to say what became of a file.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The longest a socket path may be.
@@ -48,8 +46,6 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 /// here because the error the kernel gives back names neither the limit nor the
 /// path, and a long `$APHID_HOME` is otherwise reported as a mystery.
 const MAX_SOCKET_PATH: usize = 90;
-/// Keeps attachment permission ids distinct from ordinary gateway questions.
-const ATTACHMENT_CONFIRM_BIT: u64 = 1 << 63;
 
 /// What the daemon hears from the socket.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,12 +60,21 @@ pub enum Event {
         session: Option<String>,
         request: Request,
     },
+    /// A plugin called `prompt`. It has no connection and watches nothing, so
+    /// the daemon decides where the words go.
+    Said { plugin: String, text: String },
+    /// There is a message in the outbox, or an answer in the inbox, that was
+    /// not there before.
+    Posted,
+    /// A follow-up was made, or removed.
+    Scheduled,
 }
 
 /// The listening gateway.
 pub struct Server {
     socket: PathBuf,
     shared: Arc<Shared>,
+    events: mpsc::UnboundedSender<Event>,
 }
 
 /// Sends one file to the gateway connection that owns a session.
@@ -81,22 +86,45 @@ pub struct AttachmentSender {
 
 /// One attached client.
 struct Connection {
+    /// Whether it said that it is a client. A probe never does.
+    announced: AtomicBool,
     /// What it is watching. Frames for anything else are not sent to it.
     current: Mutex<Option<String>>,
     /// What it said it was when it attached. `None` for a terminal.
     channel: Mutex<Option<String>>,
     attachments: Mutex<bool>,
+    /// Whether it comes back for what it asked. See [`Request::Attach`].
+    durable: Mutex<bool>,
     /// Envelopes meant for this one alone: its greeting, a session list, a
     /// replay it asked for.
-    direct: mpsc::UnboundedSender<Envelope>,
+    direct: mpsc::UnboundedSender<Direct>,
+}
+
+/// An envelope for one connection.
+struct Direct {
+    envelope: Envelope,
+    /// A message the client does not know to answer for. Once it is written to
+    /// the socket, that is taken for the answer.
+    written: Option<String>,
+}
+
+impl From<Envelope> for Direct {
+    fn from(envelope: Envelope) -> Self {
+        Self {
+            envelope,
+            written: None,
+        }
+    }
 }
 
 /// What the accept loop, the confirmer and the daemon all reach.
-struct Shared {
+pub(super) struct Shared {
     connections: Mutex<HashMap<u64, Arc<Connection>>>,
     next_connection: AtomicU64,
-    /// Tools waiting on an answer, by the id their frame carried.
-    answers: Answers<Decision>,
+    /// The questions, from when there is a store to keep them in.
+    desk: OnceLock<Desk>,
+    /// Files waiting on an answer. These are asked live only: what is asked is
+    /// about a file as it is now, and about the client that is there now.
     attachment_confirms: Answers<Decision>,
     attachment_confirm_connections: Mutex<HashMap<u64, (u64, u64)>>,
     attachment_answers: Answers<Result<(), String>>,
@@ -154,7 +182,7 @@ impl Server {
         let shared = Arc::new(Shared {
             connections: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(1),
-            answers: Answers::default(),
+            desk: OnceLock::new(),
             attachment_confirms: Answers::default(),
             attachment_confirm_connections: Mutex::new(HashMap::new()),
             attachment_answers: Answers::default(),
@@ -164,7 +192,7 @@ impl Server {
             directory: origin::Shared::default(),
         });
 
-        tokio::spawn(accept(listener, shared.clone(), events));
+        tokio::spawn(accept(listener, shared.clone(), events.clone()));
 
         tracing::info!(socket = %socket.display(), "gateway socket bound");
 
@@ -172,6 +200,7 @@ impl Server {
             Self {
                 socket: socket.to_path_buf(),
                 shared,
+                events,
             },
             incoming,
         ))
@@ -196,12 +225,48 @@ impl Server {
         }
     }
 
-    /// The confirmer that asks whoever is attached.
+    /// Where the plugins' `notify` and `prompt` go.
     #[must_use]
-    pub fn confirmer(&self) -> Arc<dyn Confirmer> {
+    pub fn sink(&self) -> super::GatewaySink {
+        super::GatewaySink::new(self.publisher(), self.events.clone())
+    }
+
+    /// The confirmer that asks whoever is attached, and keeps in `store` what
+    /// nobody has answered.
+    ///
+    /// Until this is called every question is refused.
+    #[must_use]
+    pub fn confirmer(
+        &self,
+        store: Arc<crate::store::Store>,
+        patience: Patience,
+    ) -> Arc<dyn Confirmer> {
+        // The first one stays. There is one store for a daemon.
+        let _ = self
+            .shared
+            .desk
+            .set(Desk::new(store, patience, self.events.clone()));
         Arc::new(GatewayConfirmer {
             shared: self.shared.clone(),
         })
+    }
+
+    /// Show a client that was just greeted the questions it can answer.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read.
+    pub fn show(&self, connection: u64) -> Result<(), crate::store::Error> {
+        self.shared.show(connection, self.durable(connection))
+    }
+
+    /// Take back the questions that are no longer open.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read.
+    pub fn tidy(&self) -> Result<(), crate::store::Error> {
+        self.shared.tidy()
     }
 
     /// Send one envelope to every connection watching it, and to the log.
@@ -220,8 +285,106 @@ impl Server {
                 .map(|connection| connection.direct.clone())
         });
         if let Some(direct) = held {
-            let _ = direct.send(envelope);
+            let _ = direct.send(envelope.into());
         }
+    }
+
+    /// Hand a message to the client that calls itself `channel`. Returns its
+    /// connection, or `None` when no such client is attached.
+    ///
+    /// The newest one, when there are more: a bridge that dialled again can
+    /// still have its old connection beside the new one.
+    ///
+    /// What another conversation says is also shown to everybody who watches
+    /// that client's session, and goes to `alate.log`. A reply is not, because
+    /// they saw it as it was said.
+    pub fn hand(&self, channel: &str, key: &str, from: Option<&str>, text: &str) -> Option<u64> {
+        self.pass(channel, key, from, text, None)
+    }
+
+    /// [`hand`](Self::hand) over a message that asks something.
+    ///
+    /// Nobody else is shown it. A terminal has the question itself, and a chat
+    /// that is no bridge was shown it as one when it attached.
+    pub fn hand_question(
+        &self,
+        channel: &str,
+        key: &str,
+        from: Option<&str>,
+        text: &str,
+        question: Question,
+    ) -> Option<u64> {
+        self.pass(channel, key, from, text, Some(question))
+    }
+
+    fn pass(
+        &self,
+        channel: &str,
+        key: &str,
+        from: Option<&str>,
+        text: &str,
+        question: Option<Question>,
+    ) -> Option<u64> {
+        let asks = question.is_some();
+        let connections = self.shared.connections.lock().ok()?;
+        let (id, client, session) = connections
+            .iter()
+            .filter(|(_, held)| {
+                held.channel
+                    .lock()
+                    .is_ok_and(|named| named.as_deref() == Some(channel))
+            })
+            // One without a session was not greeted yet.
+            .filter_map(|(id, held)| Some((*id, held, watching(held)?)))
+            .max_by_key(|(id, ..)| *id)?;
+
+        let shown = Envelope::from(
+            &session,
+            Frame::Message {
+                from: from.unwrap_or(channel).to_owned(),
+                text: text.to_owned(),
+            },
+        );
+        let durable = client.durable.lock().is_ok_and(|durable| *durable);
+        let direct = if durable {
+            Direct::from(Envelope::from(
+                &session,
+                Frame::Deliver {
+                    key: key.to_owned(),
+                    from: from.map(ToOwned::to_owned),
+                    text: text.to_owned(),
+                    question,
+                },
+            ))
+        } else {
+            Direct {
+                envelope: shown.clone(),
+                written: Some(key.to_owned()),
+            }
+        };
+        client.direct.send(direct).ok()?;
+
+        if from.is_some() && !asks {
+            self.shared.record(&shown);
+            for (_, other) in connections.iter().filter(|(other, _)| **other != id) {
+                if watching(other).as_deref() == Some(session.as_str()) {
+                    let _ = other.direct.send(shown.clone().into());
+                }
+            }
+        }
+        Some(id)
+    }
+
+    /// Where the sessions of this alate put what somebody must get.
+    #[must_use]
+    pub fn outbox(&self, store: Arc<crate::store::Store>) -> super::Outbox {
+        super::Outbox::new(store, self.events.clone())
+    }
+
+    /// Where the sessions of this alate put what they want to come back to.
+    #[must_use]
+    pub fn inbox(&self, store: Arc<crate::store::Store>) -> super::Inbox {
+        super::Inbox::new(store, self.events.clone())
     }
 
     /// Point a connection at a session. From here on it sees that one's frames.
@@ -237,7 +400,10 @@ impl Server {
     /// Whether any client is attached.
     #[must_use]
     pub fn attached(&self) -> bool {
-        self.shared.attached()
+        self.shared
+            .connections
+            .lock()
+            .is_ok_and(|connections| !connections.is_empty())
     }
 
     /// What a connection said it was when it attached.
@@ -247,10 +413,25 @@ impl Server {
     /// being had and not only that somebody is having it.
     #[must_use]
     pub fn channel(&self, connection: u64) -> Option<String> {
-        let connections = self.shared.connections.lock().ok()?;
-        let held = connections.get(&connection)?;
-        let channel = held.channel.lock().ok()?;
-        channel.clone()
+        self.shared.channel(connection)
+    }
+
+    /// Whether a connection comes back under its name for what it asked.
+    ///
+    /// Never without a name: there would be nothing to find it again by.
+    #[must_use]
+    pub fn durable(&self, connection: u64) -> bool {
+        self.channel(connection).is_some()
+            && self
+                .shared
+                .connections
+                .lock()
+                .ok()
+                .and_then(|connections| {
+                    let held = connections.get(&connection)?;
+                    held.durable.lock().ok().map(|durable| *durable)
+                })
+                .unwrap_or(false)
     }
 
     /// A sender for an attachment-capable connection.
@@ -276,9 +457,19 @@ impl Server {
 
 impl AttachmentSender {
     /// Ask only this gateway connection for permission.
+    ///
+    /// Refused when nobody answers. The file can be another one by the time
+    /// somebody would.
     pub fn confirm(&self, tool: &str, summary: &str, risk: Risk) -> Decision {
+        // From the same row of ids as every other question, so that a button
+        // that is pressed late cannot be taken for one of those.
+        let Some((desk, id)) = self.shared.desk().and_then(|desk| {
+            let id = desk.store.mint(chrono::Utc::now()).ok()?;
+            Some((desk, id.get()))
+        }) else {
+            return Decision::Deny;
+        };
         let (raw_id, answer) = self.shared.attachment_confirms.open();
-        let id = raw_id | ATTACHMENT_CONFIRM_BIT;
         if let Ok(mut waiting) = self.shared.attachment_confirm_connections.lock() {
             waiting.insert(id, (self.connection, raw_id));
         }
@@ -288,29 +479,34 @@ impl AttachmentSender {
                 .map(|connection| connection.direct.clone())
         });
         let Some(direct) = direct else {
-            self.shared.attachment_confirms.abandon(id);
+            self.shared.attachment_confirms.abandon(raw_id);
             if let Ok(mut waiting) = self.shared.attachment_confirm_connections.lock() {
                 waiting.remove(&id);
             }
             return Decision::Deny;
         };
         if direct
-            .send(Envelope::daemon(Frame::Confirm {
-                id,
-                tool: tool.to_owned(),
-                summary: summary.to_owned(),
-                risk: risk.into(),
-            }))
+            .send(
+                Envelope::daemon(Frame::Confirm {
+                    id,
+                    tool: tool.to_owned(),
+                    summary: summary.to_owned(),
+                    risk: risk.into(),
+                    to: self.shared.channel(self.connection),
+                    until: None,
+                })
+                .into(),
+            )
             .is_err()
         {
-            self.shared.attachment_confirms.abandon(id);
+            self.shared.attachment_confirms.abandon(raw_id);
             if let Ok(mut waiting) = self.shared.attachment_confirm_connections.lock() {
                 waiting.remove(&id);
             }
             return Decision::Deny;
         }
         let decision = answer
-            .recv_timeout(ANSWER_TIMEOUT)
+            .recv_timeout(desk.patience.live)
             .unwrap_or(Decision::Deny);
         if let Ok(mut waiting) = self.shared.attachment_confirm_connections.lock() {
             waiting.remove(&id);
@@ -343,15 +539,18 @@ impl AttachmentSender {
             return Err("the gateway disconnected before the attachment could be sent".to_owned());
         };
         if direct
-            .send(Envelope::from(
-                session,
-                Frame::Attachment {
-                    id,
-                    name,
-                    data,
-                    caption,
-                },
-            ))
+            .send(
+                Envelope::from(
+                    session,
+                    Frame::Attachment {
+                        id,
+                        name,
+                        data,
+                        caption,
+                    },
+                )
+                .into(),
+            )
             .is_err()
         {
             self.shared.attachment_answers.abandon(id);
@@ -387,11 +586,50 @@ impl Drop for Server {
 }
 
 impl Shared {
-    fn attached(&self) -> bool {
-        self.connections
-            .lock()
-            .map(|connections| !connections.is_empty())
-            .unwrap_or(false)
+    pub(super) fn desk(&self) -> Option<&Desk> {
+        self.desk.get()
+    }
+
+    /// Whether anybody is there who could answer a question for `to`: that
+    /// client, or a terminal, which is shown them all. Another chat is not, and
+    /// a colony never is.
+    pub(super) fn attended(&self, to: Option<&str>) -> bool {
+        self.connections.lock().is_ok_and(|connections| {
+            connections.values().any(|held| {
+                let channel = held.channel.lock().ok().and_then(|channel| channel.clone());
+                let durable = held.durable.lock().is_ok_and(|durable| *durable);
+                held.announced.load(Ordering::Relaxed)
+                    && !in_colony(held)
+                    && (!durable || (to.is_some() && channel.as_deref() == to))
+            })
+        })
+    }
+
+    /// What a connection said it was when it attached.
+    fn channel(&self, connection: u64) -> Option<String> {
+        let connections = self.connections.lock().ok()?;
+        let held = connections.get(&connection)?;
+        let channel = held.channel.lock().ok()?;
+        channel.clone()
+    }
+
+    /// Whether a connection speaks for a colony.
+    pub(super) fn colony(&self, connection: u64) -> bool {
+        self.connections.lock().is_ok_and(|connections| {
+            connections
+                .get(&connection)
+                .is_some_and(|held| in_colony(held))
+        })
+    }
+
+    /// Say something to one connection, as part of what it watches.
+    pub(super) fn tell(&self, connection: u64, frame: Frame) {
+        if let Ok(connections) = self.connections.lock()
+            && let Some(held) = connections.get(&connection)
+        {
+            let session = watching(held);
+            let _ = held.direct.send(Envelope { session, frame }.into());
+        }
     }
 
     /// How many connections are watching a session.
@@ -417,10 +655,16 @@ impl Shared {
             .unwrap_or(0)
     }
 
-    fn publish(&self, envelope: Envelope) {
+    pub(super) fn publish(&self, envelope: Envelope) {
+        self.record(&envelope);
+        let _ = self.envelopes.send(envelope);
+    }
+
+    /// Append an envelope to `alate.log`.
+    fn record(&self, envelope: &Envelope) {
         if let Ok(mut log) = self.log.lock()
             && let Some(file) = log.as_mut()
-            && let Ok(line) = serde_json::to_string(&envelope)
+            && let Ok(line) = serde_json::to_string(envelope)
         {
             // A log that cannot be written is not worth ending a session over:
             // the terminal it would be reported to may not be attached. It
@@ -430,8 +674,6 @@ impl Shared {
                 tracing::error!(%error, "could not write to alate.log");
             }
         }
-
-        let _ = self.envelopes.send(envelope);
     }
 }
 
@@ -546,43 +788,6 @@ impl Clone for Publisher {
     }
 }
 
-/// Asks whoever is attached, and refuses when nobody is.
-///
-/// The question goes to every terminal rather than only to the ones watching
-/// that session. A permission question is about the machine, not about a
-/// conversation, and being asked wherever you happen to be looking beats
-/// finding out later that a job was refused because nobody was in its window.
-struct GatewayConfirmer {
-    shared: Arc<Shared>,
-}
-
-impl Confirmer for GatewayConfirmer {
-    fn confirm(&self, tool: &str, summary: &str, risk: Risk) -> Decision {
-        // Nobody attached is nobody to ask. An unattended alate that allowed
-        // instead would be one that talks itself into anything overnight.
-        if !self.shared.attached() {
-            return Decision::Deny;
-        }
-
-        let (id, answer) = self.shared.answers.open();
-
-        self.shared.publish(Envelope::daemon(Frame::Confirm {
-            id,
-            tool: tool.to_owned(),
-            summary: summary.to_owned(),
-            risk: risk.into(),
-        }));
-
-        // Blocking is correct here and matches `UiConfirmer`: this runs on the
-        // session's own task, and the loop that serves terminals is another one.
-        let decision = answer
-            .recv_timeout(ANSWER_TIMEOUT)
-            .unwrap_or(Decision::Deny);
-        self.shared.answers.abandon(id);
-        decision
-    }
-}
-
 /// Take every terminal that arrives.
 async fn accept(listener: UnixListener, shared: Arc<Shared>, events: mpsc::UnboundedSender<Event>) {
     loop {
@@ -608,9 +813,11 @@ async fn serve(
     let (direct, mut mine) = mpsc::unbounded_channel();
 
     let connection = Arc::new(Connection {
+        announced: AtomicBool::new(false),
         current: Mutex::new(None),
         channel: Mutex::new(None),
         attachments: Mutex::new(false),
+        durable: Mutex::new(false),
         direct,
     });
     if let Ok(mut connections) = shared.connections.lock() {
@@ -623,10 +830,35 @@ async fn serve(
     let mut announced = false;
     loop {
         tokio::select! {
+            // In this order, because a greeting names the session, and the run
+            // that goes on in it can begin in the same moment. A client that
+            // heard of the run first would take it for somebody else's.
+            biased;
+            // Meant for this terminal alone, so no filtering.
+            envelope = mine.recv() => match envelope {
+                Some(Direct { envelope, written }) => {
+                    if write(&mut writer, &envelope).await.is_err() {
+                        break;
+                    }
+                    if let Some(key) = written {
+                        let _ = events.send(Event::Asked {
+                            connection: id,
+                            session: watching(&connection),
+                            request: Request::delivered(key),
+                        });
+                    }
+                }
+                None => break,
+            },
             envelope = envelopes.recv() => match envelope {
                 Ok(envelope) => {
                     let current = watching(&connection);
+                    let asks = matches!(
+                        envelope.frame,
+                        Frame::Confirm { .. } | Frame::Settled { .. }
+                    );
                     if envelope.is_for(current.as_deref())
+                        && !(asks && in_colony(&connection))
                         && write(&mut writer, &envelope).await.is_err()
                     {
                         break;
@@ -642,15 +874,6 @@ async fn serve(
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            // Meant for this terminal alone, so no filtering.
-            envelope = mine.recv() => match envelope {
-                Some(envelope) => {
-                    if write(&mut writer, &envelope).await.is_err() {
-                        break;
-                    }
-                }
-                None => break,
-            },
             line = lines.next_line() => match line {
                 Ok(Some(line)) => {
                     let Ok(request) = serde_json::from_str::<Request>(&line) else {
@@ -661,7 +884,7 @@ async fn serve(
                     // A probe connects and hangs up without saying this, which
                     // is how `is_listening` checks that an alate is awake
                     // without leaving a conversation behind it.
-                    if let Request::Attach { channel, attachments } = request {
+                    if let Request::Attach { channel, attachments, durable } = request {
                         announced = true;
                         // Before the event, so the daemon can read it back the
                         // moment it hears that somebody arrived.
@@ -671,12 +894,22 @@ async fn serve(
                         if let Ok(mut supported) = connection.attachments.lock() {
                             *supported = attachments;
                         }
+                        if let Ok(mut held) = connection.durable.lock() {
+                            *held = durable;
+                        }
+                        connection.announced.store(true, Ordering::Relaxed);
                         if events.send(Event::Opened { connection: id }).is_err() {
                             break;
                         }
                         continue;
                     }
                     if let Request::Answer { id: call, decision } = request {
+                        // An agent must not be able to grant itself permission
+                        // by asking in a group it is a member of.
+                        if in_colony(&connection) {
+                            tracing::warn!(connection = id, "an answer from a colony is not heard");
+                            continue;
+                        }
                         let belongs = shared
                             .attachment_confirm_connections
                             .lock()
@@ -687,7 +920,7 @@ async fn serve(
                         {
                             shared.attachment_confirms.answer(raw, decision.into());
                         } else {
-                            shared.answers.answer(call, decision.into());
+                            shared.answer(id, call, decision);
                         }
                         continue;
                     }
@@ -729,11 +962,19 @@ async fn serve(
     finish(&shared, id);
 }
 
-fn watching(connection: &Arc<Connection>) -> Option<String> {
+fn watching(connection: &Connection) -> Option<String> {
     match connection.current.lock() {
         Ok(current) => current.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     }
+}
+
+fn in_colony(connection: &Connection) -> bool {
+    connection.channel.lock().is_ok_and(|channel| {
+        channel
+            .as_ref()
+            .is_some_and(|channel| channel.starts_with(COLONY))
+    })
 }
 
 /// Forget a terminal that has gone.
@@ -816,12 +1057,11 @@ fn stale(socket: &Path) -> bool {
 ///
 /// Not a trust boundary: anything that can open the socket can already make the
 /// agent run commands, so there is nothing here to defend. It is a rendering
-/// one. This string goes into a session list, and a newline or a kilobyte of it
-/// would break the list.
+/// one. This string goes into a session list, and a newline would break it.
 fn stated(channel: Option<String>) -> Option<String> {
-    /// Long enough for `telegram: -1001234567890`, and short enough to sit in a
-    /// column beside an id and a time.
-    const LONGEST: usize = 32;
+    /// Long enough for `colony: #` and the longest id a group can have. The
+    /// name is also an address: what is cut off is a message in another group.
+    const LONGEST: usize = 200;
 
     let said = channel?;
     let clean: String = said

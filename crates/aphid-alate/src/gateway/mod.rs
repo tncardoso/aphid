@@ -18,17 +18,27 @@
 //! [`UiComponent`]: aphid_code::tui::UiComponent
 //! [`UiSink`]: aphid_code::tui::UiSink
 
+pub mod ask;
 pub mod attachment;
 pub mod client;
+pub mod inbox;
 pub mod message;
 pub mod origin;
+pub mod outbox;
+pub mod question;
+pub mod reply;
 pub mod server;
 pub mod wire;
 
+pub use ask::{Ask, Unaccepted, deliver};
+pub use attachment::{Outlet, Owner};
 pub use client::{Client, Reader, Writer, is_listening};
+pub use inbox::Inbox;
 pub use origin::{Directory, Origin};
+pub use outbox::Outbox;
+pub use question::Patience;
 pub use server::{Event, Publisher, Server};
-pub use wire::{Answer, Envelope, Frame, Request};
+pub use wire::{Answer, Envelope, Frame, Heard, Request};
 
 use std::sync::Arc;
 
@@ -39,20 +49,22 @@ use aphid_agent::{
 // Renamed: this module also exports a gateway `Event`, which is what the
 // daemon hears from the socket rather than what a provider streams.
 use aphid_core::{BlockKind, ContentRef, Event as Protocol};
+use tokio::sync::mpsc::UnboundedSender;
 
-/// Sends a plugin's `notify` and `prompt` output to the clients.
+/// Carries a plugin's `notify` to the clients and its `prompt` to the daemon.
 ///
 /// `log` keeps its default, which is standard error: a developer running the
 /// daemon in a terminal wants it there, and a client wants the conversation and
 /// not the tracing.
 pub struct GatewaySink {
     publisher: Publisher,
+    events: UnboundedSender<Event>,
 }
 
 impl GatewaySink {
     #[must_use]
-    pub fn new(publisher: Publisher) -> Self {
-        Self { publisher }
+    pub fn new(publisher: Publisher, events: UnboundedSender<Event>) -> Self {
+        Self { publisher, events }
     }
 }
 
@@ -63,10 +75,11 @@ impl aphid_agent::Sink for GatewaySink {
         });
     }
 
-    fn prompt(&self, _plugin: &str, text: &str) {
-        // Only the echo. The daemon has the prompt queue, and it puts what a
-        // plugin says into the same one a client's words go to.
-        self.publisher.send(Frame::Prompt {
+    fn prompt(&self, plugin: &str, text: &str) {
+        // Not echoed here. The daemon shows what it gives to the agent, and a
+        // frame sent from this side as well would show it twice.
+        let _ = self.events.send(Event::Said {
+            plugin: plugin.to_owned(),
             text: text.to_owned(),
         });
     }

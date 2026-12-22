@@ -76,6 +76,15 @@ impl AgentHandle {
         self.cancel.load(Ordering::Relaxed)
     }
 
+    /// Forget a cancellation that an earlier run stopped for.
+    ///
+    /// A run does this itself as it starts. This is for whoever does work of
+    /// that run before it, with [`Agent::call`], and must hear a cancellation
+    /// that comes in between.
+    pub fn rearm(&self) {
+        self.cancel.store(false, Ordering::Relaxed);
+    }
+
     pub(crate) fn flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
     }

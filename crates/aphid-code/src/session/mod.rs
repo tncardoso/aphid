@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aphid_agent::Agent;
-use aphid_core::{Role, Transcript};
+use aphid_core::{ContentInput, ContentRef, Role, ToolResultMeta, Transcript};
 
 /// A session to continue, and the message on it to continue from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +165,154 @@ pub fn splice(
         });
     }
     keep.len()
+}
+
+/// How far a run got before it stopped, as its transcript tells it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// Its prompt is not in the file, so nothing it did can be lost or
+    /// repeated.
+    NotStarted,
+    /// The prompt is there, and no answer that ends the work is.
+    Unfinished,
+    /// The model said the last thing it had to say.
+    Answered,
+}
+
+/// How far the run that began after the message `start` got. `None` is a run
+/// that began an empty session.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read.
+pub fn progress(session: &SessionComponent, start: Option<&str>) -> Result<Progress, String> {
+    let (contents, tip) = session.with_store(|store| {
+        store
+            .contents()
+            .map(|contents| (contents, store.tip().map(ToOwned::to_owned)))
+            .map_err(|error| error.to_string())
+    })??;
+    let path = contents.path_to(tip.as_deref());
+    let from = start
+        .and_then(|start| {
+            path.iter()
+                .position(|index| contents.records[*index].id.as_deref() == Some(start))
+        })
+        .map_or(0, |at| at + 1);
+    let said: Vec<&Record> = path[from..]
+        .iter()
+        .map(|index| &contents.records[*index])
+        .filter(|record| record.role != Role::System)
+        .collect();
+
+    if !said.iter().any(|record| record.role == Role::User) {
+        return Ok(Progress::NotStarted);
+    }
+    let answered = said.last().is_some_and(|last| {
+        last.role == Role::Assistant
+            && !last
+                .assistant
+                .as_ref()
+                .is_some_and(|meta| meta.stop.is_failure())
+            && !last
+                .content
+                .iter()
+                .any(|block| matches!(block, Block::ToolCall { .. }))
+    });
+    Ok(if answered {
+        Progress::Answered
+    } else {
+        Progress::Unfinished
+    })
+}
+
+/// Make a transcript that a run left behind one the model can continue, ready
+/// for [`Agent::resume`].
+///
+/// An answer that failed is dropped from the end, with whatever was noted
+/// after it: it holds half a sentence, or nothing. It stays in the file, on a
+/// branch of its own. Then each tool call without a result is given `reason`
+/// as an error, because a provider refuses a call nobody answered.
+///
+/// Doing it again changes nothing. Returns how many calls were answered.
+///
+/// # Errors
+///
+/// Fails when the file cannot be written.
+pub fn repair(
+    session: &SessionComponent,
+    agent: &mut Agent,
+    reason: &str,
+) -> Result<usize, String> {
+    let write = |agent: &Agent| {
+        session
+            .with_store(|store| store.flush(agent.transcript()))?
+            .map_err(|error| error.to_string())
+    };
+
+    let transcript = agent.transcript();
+    let failed = (0..transcript.len())
+        .rev()
+        .find(|index| role_at(transcript, *index) != Some(Role::System))
+        .filter(|index| {
+            transcript
+                .get(*index)
+                .and_then(|message| message.assistant().map(|meta| meta.stop_reason))
+                .is_some_and(aphid_core::StopReason::is_failure)
+        });
+    if let Some(index) = failed {
+        agent.transcript_mut().truncate(index);
+        // Written before anything is added, or the file could not tell a
+        // shorter transcript from the one it holds.
+        write(agent)?;
+    }
+
+    let missing = unanswered(agent.transcript());
+    for (id, name) in &missing {
+        let mut meta = ToolResultMeta::new(id, name);
+        meta.is_error = true;
+        agent
+            .transcript_mut()
+            .push_tool_result(meta, &[ContentInput::Text(reason)]);
+    }
+    write(agent)?;
+    Ok(missing.len())
+}
+
+/// The calls of the last answer that have no result, as `(id, name)`.
+fn unanswered(transcript: &Transcript) -> Vec<(String, String)> {
+    let Some(last) = (0..transcript.len())
+        .rev()
+        .find(|index| role_at(transcript, *index) == Some(Role::Assistant))
+    else {
+        return Vec::new();
+    };
+    let answered: Vec<String> = (last + 1..transcript.len())
+        .filter_map(|index| {
+            let message = transcript.get(index)?;
+            Some(message.tool_result()?.tool_call_id.to_string())
+        })
+        .collect();
+    transcript
+        .get(last)
+        .into_iter()
+        .flat_map(|message| {
+            message
+                .content()
+                .filter_map(|content| match content {
+                    ContentRef::ToolCall(call) => {
+                        Some((call.id().to_owned(), call.name().to_owned()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|(id, _)| !answered.contains(id))
+        .collect()
+}
+
+fn role_at(transcript: &Transcript, index: usize) -> Option<Role> {
+    transcript.get(index).map(|message| message.role())
 }
 
 /// How a checkout picks where the session continues.

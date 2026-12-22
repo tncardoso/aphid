@@ -10,13 +10,23 @@
 //! a [`JoinSet`](tokio::task::JoinSet) of running sessions, and the same set is
 //! read by the code that would be its update.
 //!
-//! Four things put words to an alate, and each says which conversation it means:
+//! Five things put words to an alate, and each says which conversation it means:
 //!
 //! - a terminal, into the session it is watching;
 //! - a rhai plugin calling `prompt`, into the resident session;
 //! - the heartbeat, into the resident session;
 //! - a cron job, into a session opened for it, which is why a job never lands
-//!   in the middle of what somebody was saying.
+//!   in the middle of what somebody was saying;
+//! - a follow-up, into the session that made it, or as a job when that one has
+//!   closed.
+//!
+//! None of them starts a run. Each puts an event in the [`store`](crate::store),
+//! and [`inbox`] starts runs from there, which is what lets the next process go
+//! on from where this one stopped. What somebody must get goes the other way
+//! through the same file, and [`outbox`] brings it to them.
+
+mod inbox;
+mod outbox;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -27,27 +37,26 @@ use aphid_code::model::Catalog;
 use aphid_code::plugins::scripts;
 use aphid_code::scripting::{PluginHost, ScriptHost};
 use aphid_code::tools::Workspace;
-use chrono::Local;
+use chrono::{DateTime, Local};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::config::Config;
-use crate::cron::{self, CronComponent, Crontab};
+use crate::cron::{self, Crontab};
 use crate::gateway::origin;
 use crate::gateway::wire::{Envelope, Frame, Request};
-use crate::gateway::{Event, GatewaySink, Server};
+use crate::gateway::{Event, Server};
 use crate::heartbeat::Schedule;
 use crate::home::Home;
 use crate::memory::Memory;
 use crate::sandbox::Policy as SandboxPolicy;
 use crate::sessions::{Blueprint, Kind, Sessions, stored};
+use crate::store::{Body, SessionId, Store};
+
+pub use inbox::Timing;
 
 /// How often the rhai plugins get their `on_tick`. The terminal UI's cadence,
 /// for the same reason: often enough to feel live, rare enough to cost nothing.
 const TICK: Duration = Duration::from_millis(250);
-
-/// How often the clock is read. A heartbeat and a crontab are measured in
-/// minutes, so this is finer than either needs.
-const CLOCK: Duration = Duration::from_secs(5);
 
 /// What to start an alate with.
 pub struct Options {
@@ -74,6 +83,14 @@ pub struct Options {
 struct Alate {
     home: Home,
     server: Server,
+    store: Arc<Store>,
+    timing: Timing,
+    /// When the finished records were last looked over.
+    pruned: DateTime<Local>,
+    /// What was handed to a client and is not answered for.
+    flights: outbox::Flights,
+    /// What the store last could not do, until it can again.
+    trouble: Option<String>,
     host: Arc<PluginHost>,
     blueprint: Blueprint,
     sessions: Sessions,
@@ -95,9 +112,19 @@ struct Alate {
 /// # Errors
 ///
 /// Fails when the model cannot be resolved, the API key is missing, the socket
-/// cannot be bound — which usually means this instance is already running — or
-/// the resident session cannot be opened.
+/// cannot be bound — which usually means this instance is already running —
+/// `alate.db` is damaged or was written by a newer aphid, or the resident
+/// session cannot be opened.
 pub async fn run(options: Options) -> Result<(), String> {
+    run_with(options, Timing::default()).await
+}
+
+/// [`run`], with other waits. For tests, which have less time.
+///
+/// # Errors
+///
+/// As [`run`].
+pub async fn run_with(options: Options, timing: Timing) -> Result<(), String> {
     // Ignored: a test that runs more than one alate in the same process calls
     // this more than once, and a second `set_global_default` must not panic.
     let _ = tracing_subscriber::fmt()
@@ -179,6 +206,10 @@ pub async fn run(options: Options) -> Result<(), String> {
         })?;
     let directory = server.directory();
 
+    // After the bind, which only one process at a time can do. That is what
+    // makes a run marked as running one that nobody is running.
+    let store = Arc::new(Store::open(&home.database()).map_err(|error| error.to_string())?);
+
     // Once for the whole daemon, not once per session: loading the scripts
     // twice would double every hook, and the host's own session is the
     // daemon's lifetime.
@@ -193,7 +224,7 @@ pub async fn run(options: Options) -> Result<(), String> {
             workspace.root(),
             sandbox.network == crate::sandbox::Network::Host,
         ),
-        Arc::new(GatewaySink::new(server.publisher())),
+        Arc::new(server.sink()),
         &processes,
     );
     problems.extend(discovery);
@@ -201,16 +232,16 @@ pub async fn run(options: Options) -> Result<(), String> {
     // The tools' half of the colony, made here because the composition mounts
     // it below. The bridge's half is started after the socket is bound, later.
     #[cfg(feature = "colony")]
-    let (colony, colony_outbound) = colony_handle(&config);
+    let (colony, colony_outbound) = colony_handle(&config, &store);
 
     // One composition for the whole alate: the plugin host is shared, and a
     // tick belongs to the daemon rather than to whichever conversation is open.
     let composition = aphid_agent::rt::Composition::new();
 
-    // Mounted once for the whole daemon, not once per session: the scripts,
-    // the crontab tool and the colony tools belong to the alate, and mounting
-    // them N times made every hook and every plugin instruction repeat once
-    // per conversation. They go in before `SessionStart`, so a script's
+    // Mounted once for the whole daemon, not once per session: the scripts and
+    // the colony tools belong to the alate, and mounting them N times made
+    // every hook and every plugin instruction repeat once per conversation.
+    // They go in before `SessionStart`, so a script's
     // `session_start` hook hears the start it was written for.
     if !host.is_empty() {
         composition
@@ -220,17 +251,6 @@ pub async fn run(options: Options) -> Result<(), String> {
             )
             .map_err(|error| format!("could not mount the scripts: {error}"))?;
     }
-    composition
-        .mount(
-            Arc::new(CronComponent::new(
-                crontab.clone(),
-                None,
-                None,
-                &composition,
-            )),
-            serde_json::Value::Null,
-        )
-        .map_err(|error| format!("could not mount the crontab: {error}"))?;
     #[cfg(feature = "colony")]
     if let Some(colony) = &colony {
         composition
@@ -262,11 +282,16 @@ pub async fn run(options: Options) -> Result<(), String> {
         workspace: workspace.clone(),
         sessions_dir: sessions_dir.clone(),
         publisher: server.publisher(),
+        outbox: server.outbox(store.clone()),
+        inbox: server.inbox(store.clone()),
         memory,
         crontab: crontab.clone(),
         stream_fn,
         processes,
-        permissions: Blueprint::permissions(&config, server.confirmer()),
+        permissions: Blueprint::permissions(
+            &config,
+            server.confirmer(store.clone(), timing.question),
+        ),
         #[cfg(feature = "colony")]
         colony: colony.clone(),
     };
@@ -279,6 +304,11 @@ pub async fn run(options: Options) -> Result<(), String> {
             .map(|level| format!("{level:?}").to_lowercase()),
         home,
         server,
+        store,
+        timing,
+        pruned: Local::now(),
+        flights: outbox::Flights::default(),
+        trouble: None,
         host: host.clone(),
         blueprint,
         sessions: Sessions::new(),
@@ -289,12 +319,11 @@ pub async fn run(options: Options) -> Result<(), String> {
         sessions_dir,
     };
 
-    // The resident session, which the heartbeat wakes into and which outlives
-    // every terminal.
-    let resident = alate.blueprint.open(Kind::Resident)?;
-    let resident_id = resident.id.clone();
-    alate.sessions.insert(resident);
-    alate.opened(&resident_id);
+    // Before any client is served: a chat that attaches finds the session it
+    // left, and does not get a new one beside it. The resident session is there
+    // afterwards, which the heartbeat wakes into and which outlives every
+    // terminal.
+    alate.recover()?;
 
     for problem in problems
         .iter()
@@ -344,6 +373,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         alate.home.name(),
         colony,
         colony_outbound,
+        alate.store.clone(),
     );
     #[cfg(not(feature = "colony"))]
     if config.gateway.colony.is_some() {
@@ -564,16 +594,15 @@ impl Alate {
             id = format!("{file}:{node}.{count}");
             count += 1;
         }
-        let kind = Kind::Attached {
-            connection,
-            channel: self.server.channel(connection),
-            attachments: self.server.attachment_sender(connection).is_some(),
-        };
+        let kind = self.attached(connection);
         let resume = aphid_code::session::Resume {
             path,
             at: Some(node.clone()),
         };
-        let mut session = match self.blueprint.open_at(kind, Some((&resume, &id))) {
+        let mut session = match self
+            .blueprint
+            .open_at(kind, Some(connection), Some((&resume, &id)))
+        {
             Ok(session) => session,
             Err(error) => {
                 say(self, error);
@@ -587,8 +616,10 @@ impl Alate {
                 return;
             }
         };
-        self.sessions.insert(session);
-        self.opened(&id);
+        if let Err(error) = self.admit(session) {
+            say(self, error);
+            return;
+        }
         self.watch(connection, &id);
         if let Some(text) = prefill {
             self.server
@@ -626,30 +657,23 @@ impl Alate {
         }
     }
 
-    /// Put words into a session, and show everybody watching it what was said.
-    fn enqueue(&mut self, id: &str, text: String) {
-        let Some(session) = self.sessions.get_mut(id) else {
-            return;
-        };
-        session.enqueue(text.clone());
-        tracing::info!(session = %id, channel = %session.kind.label(), "message enqueued");
-        self.server.send(Envelope::from(id, Frame::Prompt { text }));
-    }
-
-    /// The session a plugin's `prompt` and the heartbeat go to.
-    fn resident(&self) -> Option<String> {
-        self.sessions.resident().map(ToOwned::to_owned)
+    /// The kind of session a connection gets.
+    fn attached(&self, connection: u64) -> Kind {
+        Kind::Attached {
+            channel: self.server.channel(connection),
+            attachments: self.server.attachment_sender(connection).is_some(),
+            durable: self.server.durable(connection),
+        }
     }
 
     /// Open a session, announce it, and give back its id.
-    fn open(&mut self, kind: Kind) -> Option<String> {
-        match self.blueprint.open(kind) {
-            Ok(session) => {
-                let id = session.id.clone();
-                self.sessions.insert(session);
-                self.opened(&id);
-                Some(id)
-            }
+    fn open(&mut self, kind: Kind, owner: Option<u64>) -> Option<String> {
+        let opened = self.blueprint.open(kind, owner).and_then(|session| {
+            let id = session.id.clone();
+            self.admit(session).map(|()| id)
+        });
+        match opened {
+            Ok(id) => Some(id),
             Err(error) => {
                 self.server
                     .send(Envelope::daemon(Frame::Notice { text: error }));
@@ -658,13 +682,44 @@ impl Alate {
         }
     }
 
+    /// Close a session, with its run and with what waits for it.
     fn close(&mut self, id: &str) {
+        let closed = self.store.close(&SessionId::new(id));
+        if let Some(cancelled) = self.kept(closed)
+            && cancelled > 0
+        {
+            tracing::info!(session = %id, cancelled, "waiting events cancelled");
+        }
         if self.sessions.close(id).is_some() {
             tracing::info!(session = %id, "session closed");
             origin::write(&self.directory).closed(id);
             self.server
                 .send(Envelope::daemon(Frame::SessionClosed { id: id.to_owned() }));
         }
+    }
+
+    /// The session a new connection starts in.
+    ///
+    /// A client gets a conversation of its own, so two people attached are not
+    /// typing into one transcript. It is named after whatever the client said
+    /// it was, so a listing tells a terminal from a chat. A durable client gets
+    /// the one it left, when that still has work in it.
+    fn enter(&mut self, connection: u64) -> Option<String> {
+        let kind = self.attached(connection);
+        if let Kind::Attached {
+            channel: Some(channel),
+            durable: true,
+            ..
+        } = &kind
+            && let Some(id) = self.sessions.adoptable(channel)
+        {
+            let session = self.sessions.get_mut(&id)?;
+            session.owner.set(Some(connection));
+            session.held = None;
+            tracing::info!(connection, session = %id, "session taken up again");
+            return Some(id);
+        }
+        self.open(kind, Some(connection))
     }
 
     /// Replay a session to one terminal, live or stored, and point it there.
@@ -721,26 +776,24 @@ async fn drive(alate: &mut Alate, mut events: UnboundedReceiver<Event>) {
         .then_some(bus);
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut clock = tokio::time::interval(CLOCK);
+    let mut clock = tokio::time::interval(alate.timing.clock);
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        // Every session that can run, runs. This is what makes a job concurrent
+        // with a conversation: a long turn in one session holds up nothing in
+        // another.
+        //
+        // No start of a run is announced here. The gateway component reports
+        // the turn from inside the run, and a frame sent here as well would be
+        // the same news twice — on the wire and in `alate.log`.
+        alate.questions();
+        alate.pump();
+        alate.deliver();
+        let alarm = alate.alarm();
+
         tokio::select! {
-            (id, outcome) = alate.sessions.finished() => {
-                if outcome.is_none() {
-                    tracing::error!(session = %id, "session panicked");
-                    alate.server.send(Envelope::daemon(Frame::Notice {
-                        text: format!("the run in session {id} panicked; the session is closed"),
-                    }));
-                    alate.server.send(Envelope::daemon(Frame::SessionClosed { id: id.clone() }));
-                    continue;
-                }
-                // A job's session exists for its run, and the run is over. Its
-                // transcript stays on disk, where `/session` can still open it.
-                if matches!(alate.sessions.get(&id).map(|s| &s.kind), Some(Kind::Cron { .. })) {
-                    alate.close(&id);
-                }
-            }
+            ended = alate.sessions.finished() => alate.finish(ended),
             event = events.recv() => match event {
                 // The listener is gone, which is the daemon shutting down.
                 None => break,
@@ -756,18 +809,10 @@ async fn drive(alate: &mut Alate, mut events: UnboundedReceiver<Event>) {
                     bus.emit(&mut aphid_code::events::Tick);
                 });
             }
-            _ = clock.tick() => wake(alate),
+            _ = clock.tick() => alate.wake(),
+            () = tokio::time::sleep(alarm.unwrap_or_default()), if alarm.is_some() => {}
             () = shutdown() => break,
         }
-
-        // Every session that can run, runs. This is what makes a job concurrent
-        // with a conversation: a long turn in one session holds up nothing in
-        // another.
-        //
-        // Nothing is announced here. The gateway component reports the
-        // turn from inside the run, and a frame sent here as well would be the
-        // same news twice — on the wire and in `alate.log`.
-        alate.sessions.start_ready();
     }
 }
 
@@ -775,17 +820,9 @@ async fn drive(alate: &mut Alate, mut events: UnboundedReceiver<Event>) {
 fn handle(alate: &mut Alate, event: Event) {
     match event {
         Event::Opened { connection } => {
-            // A client gets a conversation of its own, so two people attached
-            // are not typing into one transcript. It is named after whatever
-            // the client said it was, so a listing tells a terminal from a chat.
             let channel = alate.server.channel(connection);
-            let attachments = alate.server.attachment_sender(connection).is_some();
             tracing::info!(connection, channel = ?channel, "client connected");
-            let Some(id) = alate.open(Kind::Attached {
-                connection,
-                channel,
-                attachments,
-            }) else {
+            let Some(id) = alate.enter(connection) else {
                 return;
             };
             alate.server.watch(connection, &id);
@@ -803,26 +840,55 @@ fn handle(alate: &mut Alate, event: Event) {
                     },
                 ),
             );
+            if let Some(channel) = channel
+                && alate.server.durable(connection)
+            {
+                alate.ask_again(connection, &id, &channel);
+            }
+            let shown = alate.server.show(connection);
+            alate.kept(shown);
         }
         Event::Closed { connection } => {
             tracing::info!(connection, "client disconnected");
+            alate.lost(connection);
             for id in alate.sessions.owned_by(connection) {
-                alate.close(&id);
+                alate.left(&id);
             }
         }
+        Event::Said { plugin, text } => alate.plugin(plugin, text),
+        // The loop looks at the outbox after everything it hears.
+        Event::Posted => {}
+        Event::Scheduled => alate.rescheduled(),
         Event::Asked {
             connection,
             session,
             request,
         } => match request {
-            Request::Prompt { text } => {
-                if let Some(id) = session {
-                    alate.enqueue(&id, text);
-                }
+            Request::Prompt { text, key, gather } => {
+                alate.said(
+                    connection,
+                    session.as_deref(),
+                    Body::Text(text),
+                    key,
+                    gather,
+                );
             }
+            Request::Recording { key, file } => {
+                let body = Body::Recording { file };
+                alate.said(connection, session.as_deref(), body, Some(key), false);
+            }
+            Request::RecordingResult { key, heard } => {
+                alate.heard(connection, session.as_deref(), &key, heard);
+            }
+            Request::Delivered {
+                key,
+                error,
+                permanent,
+                retry_after,
+            } => alate.answered(&key, outbox::Answer::new(error, permanent, retry_after)),
             Request::Cancel => {
-                if let Some(session) = session.and_then(|id| alate.sessions.get(&id)) {
-                    session.cancel();
+                if let Some(id) = session {
+                    alate.cancel(&id);
                 }
             }
             Request::Watch { id } => alate.watch(connection, &id),
@@ -838,14 +904,20 @@ fn handle(alate: &mut Alate, event: Event) {
                 );
             }
             Request::New => {
-                let channel = alate.server.channel(connection);
-                let attachments = alate.server.attachment_sender(connection).is_some();
-                if let Some(id) = alate.open(Kind::Attached {
-                    connection,
-                    channel,
-                    attachments,
-                }) {
-                    alate.watch(connection, &id);
+                let kind = alate.attached(connection);
+                let before = alate.sessions.owned_by(connection);
+                let durable = matches!(kind, Kind::Attached { durable: true, .. });
+                let Some(id) = alate.open(kind, Some(connection)) else {
+                    return;
+                };
+                alate.watch(connection, &id);
+                // A bridge stays attached for days, so what it leaves is over
+                // as soon as nothing is going on there. A terminal can go back
+                // to a session it had, until it detaches.
+                if durable {
+                    for old in before {
+                        alate.release(&old);
+                    }
                 }
             }
             // Both answered inside the server: an answer belongs to the tool
@@ -853,42 +925,6 @@ fn handle(alate: &mut Alate, event: Event) {
             // `Event::Opened`.
             Request::Answer { .. } | Request::AttachmentResult { .. } | Request::Attach { .. } => {}
         },
-    }
-}
-
-/// The clock: the heartbeat, and anything the crontab has come due.
-fn wake(alate: &mut Alate) {
-    let now = Local::now();
-
-    // Into the resident session, and only while it is idle. A heartbeat that
-    // queued behind a running turn would arrive with its moment already past.
-    if let Some(id) = alate.resident()
-        && alate
-            .sessions
-            .get(&id)
-            .is_some_and(|session| session.ready() || !session.info().running)
-        && let Some(note) = alate.schedule.due(now.with_timezone(&chrono::Utc))
-    {
-        alate.server.send(Envelope::daemon(Frame::Heartbeat {
-            at: now.format("%Y-%m-%d %H:%M %Z").to_string(),
-            note: note.clone(),
-        }));
-        alate.enqueue(&id, note);
-    }
-
-    let due = cron::lock(&alate.crontab).due(now);
-    for entry in due {
-        // Its own session, always: a job starts from nothing and leaves nothing
-        // behind in a conversation somebody else is having.
-        let Some(id) = alate.open(Kind::Cron {
-            name: entry.name.clone(),
-            origin: entry.origin.clone(),
-        }) else {
-            continue;
-        };
-        // Nothing is announced here: `open` already sent `SessionOpened`, and
-        // its kind names the job.
-        alate.enqueue(&id, entry.prompt.clone());
     }
 }
 
@@ -1174,6 +1210,7 @@ fn api_key(model: &aphid_core::Model) -> Result<String, String> {
 #[cfg(feature = "colony")]
 fn colony_handle(
     config: &Config,
+    store: &Arc<Store>,
 ) -> (
     Option<crate::colony::Shared>,
     tokio::sync::mpsc::UnboundedReceiver<crate::colony::Outbound>,
@@ -1185,6 +1222,7 @@ fn colony_handle(
         Ok(keys) => Some(Arc::new(crate::colony::Colony::new(
             sender,
             keys.public_key(),
+            store.clone(),
         ))),
         Err(why) => {
             tracing::error!(%why, "colony: no key");
@@ -1207,6 +1245,7 @@ fn colony_bridge(
     name: &str,
     colony: Option<crate::colony::Shared>,
     outbound: tokio::sync::mpsc::UnboundedReceiver<crate::colony::Outbound>,
+    store: Arc<Store>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let wanted = config.gateway.colony.as_ref()?;
     let notices = server.publisher();
@@ -1258,5 +1297,6 @@ fn colony_bridge(
         notices,
         colony,
         outbound,
+        store,
     }))
 }

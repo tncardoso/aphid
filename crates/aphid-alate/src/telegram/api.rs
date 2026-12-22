@@ -22,8 +22,70 @@ use serde_json::Value;
 /// The real Telegram, for the configuration that names none.
 pub const API: &str = "https://api.telegram.org";
 
+/// Why a call did not work.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    /// No answer, or none that can be read. Nobody knows what became of it.
+    #[error("{0}")]
+    Unreachable(String),
+    /// Telegram answered no.
+    #[error("{why}")]
+    Refused {
+        /// The `error_code`, which is an HTTP status.
+        code: u16,
+        why: String,
+        /// How many seconds to leave this chat alone.
+        retry_after: Option<u64>,
+    },
+}
+
+impl Error {
+    /// Whether the same call would be refused each time.
+    ///
+    /// A 403 is a bot that was blocked or thrown out. A 400 is about the call
+    /// itself, such as a chat that does not exist. Anything else can pass: a
+    /// server in trouble, too many messages, a token that somebody will mend.
+    #[must_use]
+    pub fn permanent(&self) -> bool {
+        match self {
+            Self::Unreachable(_) => false,
+            Self::Refused { code, .. } => matches!(code, 400 | 403),
+        }
+    }
+
+    #[must_use]
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::Unreachable(_) => None,
+            Self::Refused { retry_after, .. } => *retry_after,
+        }
+    }
+}
+
+/// Read what a method answered with: its result, or why there is none.
+fn answer(method: &str, answer: &Value) -> Result<Value, Error> {
+    if answer.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(answer.get("result").cloned().unwrap_or(Value::Null));
+    }
+    let why = answer
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("no reason given");
+    Err(Error::Refused {
+        code: answer
+            .get("error_code")
+            .and_then(Value::as_u64)
+            .and_then(|code| code.try_into().ok())
+            .unwrap_or(0),
+        why: format!("{method} was refused: {why}"),
+        retry_after: answer
+            .pointer("/parameters/retry_after")
+            .and_then(Value::as_u64),
+    })
+}
+
 /// One call in flight.
-pub type Call<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
+pub type Call<'a> = Pin<Box<dyn Future<Output = Result<Value, Error>> + Send + 'a>>;
 
 /// One download in flight.
 pub type Fetch<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
@@ -97,21 +159,14 @@ impl Api for Live {
                 .await
                 // Without the URL, always: the URL has the bot token in it, and
                 // this string goes to the terminals and into `alate.log`.
-                .map_err(|error| format!("{method} failed: {}", error.without_url()))?;
+                .map_err(|error| {
+                    Error::Unreachable(format!("{method} failed: {}", error.without_url()))
+                })?;
 
-            let answer: Value = response
-                .json()
-                .await
-                .map_err(|error| format!("{method} gave no JSON: {}", error.without_url()))?;
-
-            if answer.get("ok").and_then(Value::as_bool) != Some(true) {
-                let why = answer
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("no reason given");
-                return Err(format!("{method} was refused: {why}"));
-            }
-            Ok(answer.get("result").cloned().unwrap_or(Value::Null))
+            let said: Value = response.json().await.map_err(|error| {
+                Error::Unreachable(format!("{method} gave no JSON: {}", error.without_url()))
+            })?;
+            answer(method, &said)
         })
     }
 
@@ -160,19 +215,54 @@ impl Api for Live {
                 .multipart(form)
                 .send()
                 .await
-                .map_err(|error| format!("sendDocument failed: {}", error.without_url()))?;
-            let answer: Value = response
-                .json()
-                .await
-                .map_err(|error| format!("sendDocument gave no JSON: {}", error.without_url()))?;
-            if answer.get("ok").and_then(Value::as_bool) != Some(true) {
-                let why = answer
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("no reason given");
-                return Err(format!("sendDocument was refused: {why}"));
-            }
-            Ok(answer.get("result").cloned().unwrap_or(Value::Null))
+                .map_err(|error| {
+                    Error::Unreachable(format!("sendDocument failed: {}", error.without_url()))
+                })?;
+            let said: Value = response.json().await.map_err(|error| {
+                Error::Unreachable(format!(
+                    "sendDocument gave no JSON: {}",
+                    error.without_url()
+                ))
+            })?;
+            answer("sendDocument", &said)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn an_answer_of_telegram_is_read() {
+        let result = answer(
+            "sendMessage",
+            &json!({ "ok": true, "result": { "message_id": 1 } }),
+        );
+        assert_eq!(result, Ok(json!({ "message_id": 1 })));
+
+        let said = |code: u16, description: &str| {
+            let error = answer(
+                "sendMessage",
+                &json!({
+                    "ok": false,
+                    "error_code": code,
+                    "description": description,
+                    "parameters": { "retry_after": 17 },
+                }),
+            )
+            .expect_err("refused");
+            assert!(error.to_string().contains(description), "{error}");
+            assert_eq!(error.retry_after(), Some(17));
+            error.permanent()
+        };
+        assert!(said(400, "Bad Request: chat not found"));
+        assert!(said(403, "Forbidden: bot was blocked by the user"));
+        assert!(!said(401, "Unauthorized"));
+        assert!(!said(429, "Too Many Requests: retry after 17"));
+        assert!(!said(502, "Bad Gateway"));
+        assert!(!Error::Unreachable("no network".to_owned()).permanent());
     }
 }
