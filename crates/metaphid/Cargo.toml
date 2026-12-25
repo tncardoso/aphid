@@ -1,0 +1,30 @@
+[package]
+name = "metaphid"
+description = "A meta-harness: one chat that never ends, over the coding agent that you already use"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+include = ["/src", "/tests", "/Cargo.toml"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+iocraft.workspace = true
+jiff.workspace = true
+libc.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol.workspace = true
+tempfile.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[lints]
+workspace = true

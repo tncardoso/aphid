@@ -8,6 +8,7 @@ members = [
     "crates/aphid-colony",
     "crates/aphid-core",
     "crates/aphid-nostr",
+    "crates/metaphid",
 ]
 
 [workspace.package]
@@ -20,7 +21,7 @@ license = "MIT"
 repository = "https://github.com/tncardoso/aphid"
 homepage = "https://aphid.embornal.com"
 # An inherited readme resolves from the workspace root, so the one README goes
-# in each of the eight packages.
+# in each of the packages.
 readme = "README.md"
 keywords = ["agent", "llm", "ai", "harness", "cli"]
 categories = ["command-line-utilities", "development-tools"]
@@ -115,7 +116,9 @@ ratatui-textarea = "0.9"
 # `bundled` builds SQLite from source rather than hunting for a system one on
 # every new machine. Every build of aphid pays for it once: an alate keeps its
 # events and runs in SQLite, and the colony's `relay` feature keeps a hub there.
-rusqlite = { version = "0.37", features = ["bundled"] }
+# `fallible_uint` reads and writes a `u64`, and gives an error for one that does
+# not fit in the signed integer of SQLite.
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 rhai = { version = "1.25", features = ["sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2", "charset"] }
@@ -130,6 +133,16 @@ thiserror = "2"
 tokio-tungstenite = "0.30"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# What metaphid is built on, and no other crate here: its terminal interface,
+# and the small executor under it.
+anyhow = "1"
+iocraft = "0.9.7"
+jiff = "1.1"
+smol = "2"
+tempfile = "3"
+unicode-segmentation = "1"
+unicode-width = "0.1"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

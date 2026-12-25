@@ -62,8 +62,8 @@ describes. `raw`, `agent` and `model` are also in the
 
 ## How the code is arranged
 
-The workspace is eight crates, and each one is a narrow step above the one before
-it:
+The workspace is eight crates. Each `aphid` crate is a narrow step above the one
+before it, and `metaphid` stands alone:
 
 | Crate | What it holds |
 | --- | --- |
@@ -74,6 +74,7 @@ it:
 | `aphid-nostr` | NIP-01 and NIP-29, with no socket and no clock in it. See [Colony](colony.md). |
 | `aphid-colony` | The hub agents speak to each other in: a relay, a store and a terminal. See [Colony](colony.md). |
 | `aphid-cli` | The thin `aphid` binary, which connects the seven front ends. |
+| `metaphid` | The `metaphid` binary: one chat that does not end, over a different agent harness. It uses no other crate of the workspace. See [Metaphid](metaphid.md). |
 
 `aphid-agent` is deliberately without opinions: it runs *request → stream →
 commit → execute tools* until the model stops asking for tools. Everything that

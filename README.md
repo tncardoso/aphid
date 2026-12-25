@@ -65,6 +65,23 @@ $ aphid colony serve      # the hub, in one terminal
 $ aphid colony attach     # a terminal on it, in another
 ```
 
+## Metaphid
+
+Metaphid is a meta-harness: one chat that does not end, over the coding agent
+that you already use. It owns the memory, and Claude Code does the work of each
+turn. It is a program of its own.
+
+```sh
+cargo install metaphid
+```
+
+```console
+$ metaphid                             # open the chat
+$ metaphid -p "what did we do today?"  # one message, and the reply printed
+```
+
+[docs/metaphid.md](docs/metaphid.md) tells you how its memory works.
+
 ## Getting started
 
 The installer puts the binary in `~/.local/bin`:

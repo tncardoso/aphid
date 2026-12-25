@@ -1,8 +1,8 @@
 # Releasing
 
 A release starts with a tag. Everything after the tag is automatic: the CI
-builds one binary for each platform, makes the GitHub release, and sends the
-eight crates to crates.io.
+builds the `aphid` and `metaphid` binaries for each platform, makes the GitHub
+release, and sends the eight crates to crates.io.
 
 ## Once, before the first release
 
@@ -14,6 +14,11 @@ Actions:
 | `CARGO_REGISTRY_TOKEN` | crates.io, at Account Settings, API Tokens, with the scope `publish-update` |
 
 `GITHUB_TOKEN` needs no work, because GitHub gives it to each workflow.
+
+The scope `publish-update` sends new versions of crates that exist. A crate that
+is not on crates.io yet needs the scope `publish-new` also. Before the first
+release with a new crate, use a token that has both scopes. After that release,
+go back to a token with `publish-update` only.
 
 ## The steps
 
@@ -81,7 +86,8 @@ with different contents, so step 4 is the step to do carefully.
 
 `cargo publish --workspace` reads the graph and sends each crate after the
 crates it needs. The order is `aphid-core`, `aphid-agent`, `aphid-code`,
-`aphid-nostr`, `aphid-colony`, `aphid-alate`, `aphid-ai`. Each
+`aphid-nostr`, `aphid-colony`, `aphid-alate`, `aphid-ai`. `metaphid` needs none
+of them, so it can go at any point. Each
 crate of the workspace names a version as well as a path in
 `[workspace.dependencies]`, because a path alone is enough to build and not
 enough to publish.

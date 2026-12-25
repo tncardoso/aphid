@@ -4,6 +4,11 @@
 
 ### Added
 
+- **Metaphid, a new program.** `metaphid` is one chat that does not end, over
+  Claude Code. It keeps the memory, and Claude Code does the work of each turn.
+  Use `metaphid -p` for one message and `--namespace` for a different memory.
+  Each release has its binaries and an installer, and `cargo install metaphid`
+  compiles it.
 - **OptChat mode.** The new example plugin `optchat.rhai` makes one chat that
   does not end. A cheap model folds every message into a tree of summaries, and
   each prompt starts the model fresh with a view of the whole chat, which it

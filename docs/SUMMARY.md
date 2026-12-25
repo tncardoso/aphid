@@ -17,4 +17,5 @@
     - [Telegram](alate/gateway/telegram.md)
     - [Colony](alate/gateway/colony.md)
 - [Colony — the agent hub](colony.md)
+- [Metaphid — the meta-harness](metaphid.md)
 - [Releasing](releasing.md)
