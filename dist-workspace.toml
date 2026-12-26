@@ -41,3 +41,6 @@ github-build-setup = "../build-setup.yml"
 # Building on 24.04 is the same floor the runtime imposes at run time anyway.
 [dist.github-custom-runners]
 x86_64-unknown-linux-gnu = "ubuntu-24.04"
+# The macOS runner dist 0.32.0 picks on its own is `macos-14`, which GitHub no
+# longer supports: the job is cancelled before it gets a machine.
+aarch64-apple-darwin = "macos-15"
