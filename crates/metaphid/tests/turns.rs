@@ -104,9 +104,14 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 }
 
 fn is_running(pid: &Value) -> bool {
+    // `ps` and not /proc, which macOS does not have.
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8(output.stdout).unwrap();
     // A zombie counts as gone: nothing of it runs.
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|stat| !stat.rsplit(')').next().unwrap().starts_with(" Z"))
+    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
 }
 
 fn signal(child: &Child, signal: libc::c_int) {
@@ -405,6 +410,9 @@ fn with_compactor(compact: &'static str, done: impl Fn(&World) -> bool) -> World
     let world = World::new(compact);
     let long = format!("hello {}", "long ".repeat(200));
     world.reply(&long);
+    // The first process can leave its own failure here. The next one deletes it
+    // as it starts, so `done` must not see it: only a new failure counts.
+    world.db().execute("DELETE FROM backoff", []).unwrap();
     let child = world.start("hang");
     wait_for("the compactor", || done(&world));
     signal(&child, libc::SIGTERM);
