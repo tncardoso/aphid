@@ -114,7 +114,7 @@ impl Sink for Recorder {
 /// Everything here is synchronous once the plugin has compiled — mounting a
 /// component with no dependencies never actually waits — so this never blocks.
 fn futures_lite_block<T>(future: impl std::future::Future<Output = T>) -> T {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     loop {

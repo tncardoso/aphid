@@ -246,7 +246,7 @@ async fn an_effect_reverts_at_most_once() {
     fn futures_lite_block(handle: aphid_agent::rt::Handle) {
         // The disposer here is synchronous, so the future is ready on first
         // poll and this never actually blocks.
-        let mut future = Box::pin(async move { handle.dispose().await });
+        let mut future = std::pin::pin!(async move { handle.dispose().await });
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(std::future::Future::poll(future.as_mut(), &mut cx).is_ready());

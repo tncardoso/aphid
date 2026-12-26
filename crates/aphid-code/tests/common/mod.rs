@@ -81,7 +81,7 @@ impl Deref for Loaded {
 /// Nothing here awaits anything real — mounting a plugin with no dependencies
 /// never waits — so this never blocks.
 pub fn block_on<T>(future: impl Future<Output = T>) -> T {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     loop {

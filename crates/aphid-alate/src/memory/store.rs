@@ -156,7 +156,7 @@ impl Memory {
                     .filter(|(word, _)| held.contains(*word))
                     .map(|(_, weight)| *weight)
                     .sum();
-                (matched > 0.0).then(|| Hit {
+                (matched > 0.0).then_some(Hit {
                     path: entry.path,
                     fact: entry.fact,
                     score: matched / total,

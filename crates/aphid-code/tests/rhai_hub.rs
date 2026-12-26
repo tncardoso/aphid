@@ -77,7 +77,7 @@ fn hub(host: Arc<PluginHost>) -> (PluginHub, Receiver<Report>) {
 
 /// Drive a future to completion on the current thread.
 fn futures_lite_block<T>(future: impl std::future::Future<Output = T>) -> T {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     loop {
